@@ -140,9 +140,10 @@ REST_FRAMEWORK = {
 FRONTEND_ORIGIN = "https://round-flower-0b9a.safdar-isl08.workers.dev"
 
 _cors = [o.strip().rstrip("/") for o in os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
-if not _cors and ON_VERCEL:
-    # Also allow Cloudflare Pages preview domains when no env var is set.
-    _cors = ["https://*.pages.dev"]
+if ON_VERCEL and "https://*.pages.dev" not in _cors:
+    # Cloudflare Pages Git deployments get a new *.pages.dev URL. Always keep
+    # this wildcard, even if CORS_ALLOWED_ORIGINS overrides the defaults.
+    _cors.append("https://*.pages.dev")
 if FRONTEND_ORIGIN not in _cors:
     _cors.append(FRONTEND_ORIGIN)
 CORS_ALLOWED_ORIGINS = _cors

@@ -80,9 +80,10 @@ No Docker, servers or containers are involved — these are managed services.
 | `REDIS_URL` | `rediss://...` connection string from step 2.2 |
 
 The frontend `https://round-flower-0b9a.safdar-isl08.workers.dev` is built into
-`settings.py`, so it works without setting `CORS_ALLOWED_ORIGINS`. If left empty
-on Vercel, `https://*.pages.dev` is allowed too for previews. Set the variable
-only if you add more frontend origins; the built-in one is always kept.
+`settings.py`. On Vercel, `https://*.pages.dev` is also always allowed, so a
+Cloudflare Pages Git deployment works without changing this variable. Set
+`CORS_ALLOWED_ORIGINS` only if you add another frontend origin; the built-in
+origins are always kept.
 
 4. **Deploy.** `build.py` applies migrations to the hosted database during the
    build. Static admin files are collected by Vercel automatically.
