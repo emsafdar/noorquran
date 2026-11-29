@@ -118,6 +118,27 @@ class TeacherCourseAssignmentTests(TestCase):
         self.profile.refresh_from_db()
         self.assertFalse(self.profile.active)
 
+    def test_django_admin_course_change_publishes_teacher(self):
+        from django import forms
+        from django.contrib.admin.sites import AdminSite
+
+        from .admin import TeacherProfileAdmin
+
+        form_class = forms.modelform_factory(
+            TeacherProfile, fields=["name", "courses", "active"])
+        form = form_class(instance=self.profile, data={
+            "name": "Teacher One", "courses": [self.course.pk], "active": False,
+        })
+        self.assertTrue(form.is_valid(), form.errors)
+        obj = form.save(commit=False)
+        obj.save()
+        TeacherProfileAdmin(TeacherProfile, AdminSite()).save_related(None, form, [], True)
+        self.profile.refresh_from_db()
+        self.assertTrue(self.profile.active)
+        listing = APIClient().get("/api/teachers/").json()
+        row = next(t for t in listing if t["id"] == "t-%d" % self.profile.pk)
+        self.assertEqual(row["courses"], [self.course.slug])
+
     def test_non_admin_cannot_assign_courses(self):
         teacher = make_user("teacher@example.com", "teacher", "Teacher Two")
         client = APIClient()

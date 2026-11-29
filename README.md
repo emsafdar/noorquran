@@ -180,6 +180,9 @@ small loader such as `python-dotenv`. Never commit `.env.local`.
 3. Approve teacher applications from **Admin → Requests**. Approve with an
    explicit temporary password (the response shows it once so you can share it
    securely); only then is a teacher login created.
+   Assign courses to the teacher in Django admin (or from the website's Admin →
+   Teachers → Assign courses). Either path publishes the teacher on the Home
+   page; clearing all courses hides them again.
 4. Register students/parents. Admissions and progress are visible only to the
    account owner, their teacher and admins — a phone number or student ID alone
    does not unlock records.

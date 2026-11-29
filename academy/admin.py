@@ -49,8 +49,21 @@ class UserAdmin(BaseUserAdmin):
 
 @admin.register(TeacherProfile)
 class TeacherProfileAdmin(admin.ModelAdmin):
-    list_display = ("user", "spec", "tag", "active")
+    list_display = ("user", "name", "course_list", "active")
     list_filter = ("active",)
+    filter_horizontal = ("courses",)
+
+    def course_list(self, obj):
+        return ", ".join(c.name for c in obj.courses.all()) or "—"
+    course_list.short_description = "Courses"
+
+    def save_related(self, request, form, formsets, change):
+        had = set(form.instance.courses.values_list("pk", flat=True))
+        super().save_related(request, form, formsets, change)
+        now = set(form.instance.courses.values_list("pk", flat=True))
+        if now != had:
+            form.instance.active = bool(now)
+            form.instance.save(update_fields=["active"])
 
 
 for _model, _opts in [
