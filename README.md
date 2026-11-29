@@ -130,7 +130,9 @@ small loader such as `python-dotenv`. Never commit `.env.local`.
 
 ## First setup (same as the old system)
 
-1. The **first user ever created is the admin** (`createsuperuser` or signup).
+1. Create the admin with `python manage.py createsuperuser` (local) or from the
+   Django admin/Django shell on the host. Anonymous self-service admin signup
+   has been removed.
 2. In `/admin/`, fill in Site settings, Courses, Packages, FAQs, Slots, News,
    Legal pages.
 3. Create teacher logins and assign courses.
@@ -145,7 +147,6 @@ Base URL: `/api/`. Login returns a token — send it as
 
 | Old RPC            | New endpoint                                  |
 |--------------------|-----------------------------------------------|
-| signup (first user = admin; afterwards `request_only`) | POST /api/auth/signup/ |
 | teacherSignup (instant teacher login) | POST /api/auth/teacher-signup/ |
 | familySignup (self → `{students:[{id,course}]}`) | POST /api/auth/family-signup/ |
 | addChild → `{student:{id,name,course}}` | POST /api/auth/add-child/ |
@@ -169,7 +170,9 @@ Base URL: `/api/`. Login returns a token — send it as
 | saveQuiz/listQuizzes/submitQuiz/myAttempts | /api/quizzes/, POST /api/quizzes/:id/submit/, GET /api/attempts/?studentId= |
 | saveAssignment/listAssignments/submitAssignment/gradeAssignment | /api/assignments/ + POST .../:id/submit\|grade/ |
 | issueCertificate/verifyCertificate | POST /api/certs/issue/, GET /api/certs/verify/?code=NQ-... |
-| saveInvoice/listInvoices/payInvoice/deleteInvoice | /api/invoices/... (family discount auto-applies) |
+| saveInvoice/listInvoices/deleteInvoice | /api/invoices/... (family discount auto-applies) |
+| requestCash (parent/student) | POST /api/invoices/:ref/request-cash/ → status `pending_cash` |
+| payInvoice (staff confirms manual payment) | POST /api/invoices/:ref/pay/ `{method: cash\|bank\|other}` |
 | sendMessage/listContacts/listThreads/listMessages/markMsgRead | /api/messages/... |
 | saveMaterial/listMaterials/deleteMaterial | /api/materials/ (`MT-` ids) |
 | fileComplaint/listComplaints/respondComplaint | /api/complaints/ (`CP-` ids) |
@@ -185,5 +188,6 @@ Base URL: `/api/`. Login returns a token — send it as
 ## Remaining production notes
 
 - Wire the reset-code sender (currently printed to console) to SMS/WhatsApp.
-- Replace demo invoice payment with a real provider before taking money.
+- Manual payment is cash/bank confirmed by staff. If a gateway is added later,
+  keep `/pay/` staff/webhook-only and do not accept client-declared success.
 - Back up the hosted Postgres database regularly.

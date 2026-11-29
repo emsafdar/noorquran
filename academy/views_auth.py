@@ -109,31 +109,6 @@ def name_from_email(email):
 
 # ---------------------------------------------------------------- auth
 
-class SignupView(APIView):
-    """First-account bootstrap only. After setup the frontpage registers
-    through family-signup / teacher-signup instead (old 'request_only')."""
-    permission_classes = [AllowAny]
-
-    def post(self, request):
-        if User.objects.exists():
-            return Response({"error": "request_only"}, status=400)
-        name = (request.data.get("name") or "").strip()[:80]
-        email = (request.data.get("email") or "").strip().lower()
-        password = request.data.get("password") or ""
-        if not name or not email or not password:
-            return Response({"error": "missing_fields"}, status=400)
-        if User.objects.filter(email=email).exists():
-            return Response({"error": "email_taken"}, status=400)
-        if len(password) < 6:
-            return Response({"error": "weak_password"}, status=400)
-        user = User.objects.create_user(
-            email=email, password=password, name=name,
-            phone=(request.data.get("phone") or "")[:30], role="admin",
-            is_active=True, is_staff=True, is_superuser=True)
-        token, _ = Token.objects.get_or_create(user=user)
-        return Response({"ok": True, "token": token.key, "user": UserSerializer(user).data})
-
-
 class TeacherSignupView(APIView):
     """Instant teacher self-registration (email + password, active at once).
     Name defaults to the email local part, like the previous server."""

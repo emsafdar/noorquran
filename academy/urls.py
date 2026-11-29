@@ -31,7 +31,6 @@ router.register("notifications", views.NotificationViewSet, basename="notificati
 
 urlpatterns = [
     # --- auth ---
-    path("auth/signup/", views_auth.SignupView.as_view()),
     path("auth/family-signup/", views_auth.FamilySignupView.as_view()),
     path("auth/add-child/", views_auth.AddChildView.as_view()),
     path("auth/teacher-signup/", views_auth.TeacherSignupView.as_view()),

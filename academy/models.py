@@ -3,7 +3,6 @@
 Record layouts mirror the previous server's shapes so the existing frontend
 works unchanged through a thin API adapter (see the static frontend config).
 """
-import random
 import secrets
 import string
 from functools import partial
@@ -20,7 +19,9 @@ def gen_code(prefix="NQ", length=6):
 
 
 def gen_cert_code():
-    return "NQ-%06d" % random.randint(100000, 999999)
+    # Long, random code: the old 6 digits were trivially brute-forceable on
+    # the public verification endpoint.
+    return gen_code("NQ", 12)
 
 
 class UserManager(BaseUserManager):
@@ -395,7 +396,11 @@ class Cert(models.Model):
 
 
 class Invoice(models.Model):
-    STATUS_CHOICES = [("unpaid", "Unpaid"), ("paid", "Paid")]
+    STATUS_CHOICES = [
+        ("unpaid", "Unpaid"),
+        ("pending_cash", "Cash payment requested"),
+        ("paid", "Paid"),
+    ]
     ref = models.CharField(max_length=16, unique=True, default=partial(gen_code, "INV"))
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="invoices")
     student_code = models.CharField(max_length=16, blank=True, default="")

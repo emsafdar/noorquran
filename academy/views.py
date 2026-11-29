@@ -1,10 +1,10 @@
 """API endpoints mirroring the previous server's RPCs (same rules, same shapes)."""
 import secrets
-from datetime import timedelta
+from datetime import datetime, timedelta
 
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
-from rest_framework import status, viewsets
+from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
@@ -105,7 +105,7 @@ def from_ms(v):
         return None
     if not v:
         return None
-    return timezone.datetime.fromtimestamp(v / 1000, tz=timezone.utc)
+    return datetime.fromtimestamp(v / 1000, tz=datetime.timezone.utc)
 
 
 def uid_of(user):
@@ -248,6 +248,14 @@ class ReviewViewSet(PublicReadMixin, viewsets.ModelViewSet):
     queryset = Review.objects.all().order_by("-created_at")
     serializer_class = ReviewSerializer
 
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if self.action in ("list", "retrieve"):
+            u = self.request.user
+            if not (getattr(u, "is_staff", False) or getattr(u, "role", None) == "admin"):
+                qs = qs.filter(active=True)
+        return qs
+
     @action(detail=False, methods=["post"],
             permission_classes=[IsParentOrStudent], throttle_classes=[ReviewThrottle])
     def submit(self, request):
@@ -345,7 +353,8 @@ class UserViewSet(viewsets.ModelViewSet):
             return Response({"error": "email_taken"}, status=400)
         u = User.objects.create_user(email=email, password=pw, name=name, phone=phone,
                                      role=role, is_active=True,
-                                     is_staff=(role == "admin"))
+                                     is_staff=(role == "admin"),
+                                     is_superuser=(role == "admin"))
         if role == "teacher":
             TeacherProfile.objects.filter(user__isnull=True, name=u.name).update(user=u)
             TeacherProfile.objects.get_or_create(user=u)
@@ -364,6 +373,7 @@ class UserViewSet(viewsets.ModelViewSet):
             return Response({"error": "cant_demote_self"}, status=400)
         u.role = role
         u.is_staff = (role == "admin")
+        u.is_superuser = (role == "admin")
         u.save()
         if role == "teacher":
             TeacherProfile.objects.filter(user__isnull=True, name=u.name).update(user=u)
@@ -400,7 +410,7 @@ class UserViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def reset_password(self, request, pk=None):
         u = self.get_object()
-        pw = request.data.get("newPassword") or request.data.get("password") or secrets.token_hex(4)
+        pw = request.data.get("newPassword") or request.data.get("password") or ""
         if len(pw) < 6:
             return Response({"error": "weak_password"}, status=400)
         u.set_password(pw)
@@ -537,6 +547,8 @@ class TeacherProfileViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ("list", "retrieve"):
             return [AllowAny()]
+        if self.action == "mine":
+            return [IsAuthenticated()]
         return [IsAdmin()]
 
     def create(self, request, *args, **kwargs):
@@ -564,7 +576,10 @@ class TeacherProfileViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get", "put"])
     def mine(self, request):
-        prof = TeacherProfile.objects.filter(user=request.user).first()
+        u = request.user
+        if not (u.role in ("teacher", "admin") or u.is_staff):
+            return Response({"error": "forbidden"}, status=403)
+        prof = TeacherProfile.objects.filter(user=u).first()
         if not prof:
             same = TeacherProfile.objects.filter(user__isnull=True, name=request.user.name).first()
             if same:
@@ -910,8 +925,6 @@ class LessonViewSet(viewsets.ModelViewSet):
     serializer_class = LessonSerializer
 
     def get_permissions(self):
-        if self.action in ("mark_attendance",):
-            return [AllowAny()]
         return [IsAuthenticated()]
 
     def get_queryset(self):
@@ -942,9 +955,6 @@ class LessonViewSet(viewsets.ModelViewSet):
             Q(user=u) | Q(parent=u) | Q(email=u.email)).values_list("code", flat=True))
         out = []
         for lesson in qs[:400]:
-            if lesson.status not in ("scheduled", "live", "requested"):
-                if lesson.status not in ("scheduled", "live"):
-                    pass
             if u.role == "teacher" and (lesson.teacher_id == u.id or lesson.teacher_name == u.name):
                 out.append(lesson)
             elif lesson.student_uid == u.id:
@@ -1156,7 +1166,6 @@ class LessonViewSet(viewsets.ModelViewSet):
         d = request.data
         room = str(d.get("room") or "")[:64]
         role = str(d.get("role") or "student")[:16]
-        name = str(d.get("name") or "")[:60]
         if not room:
             return Response({"error": "missing_room"}, status=400)
         now = timezone.now()
@@ -1180,26 +1189,54 @@ class LessonViewSet(viewsets.ModelViewSet):
             break
         if not matched:
             return Response({"ok": True, "matched": False})
-        if matched.status in ("scheduled", "requested") and now >= matched.starts_at - timedelta(minutes=30):
-            matched.status = "live"
         if now > matched.starts_at + timedelta(minutes=matched.duration_min + 30):
             matched.status = "ended"
             matched.save()
             return Response({"ok": True, "matched": False})
+
+        # Identity and authorization come from the token, never from the
+        # client-supplied name/studentId/role fields.
+        me = request.user
+        staff = me.role == "admin" or me.is_staff
+        teacher = me.role == "teacher"
+        my_codes = set(Admission.objects.filter(
+            Q(user=me) | Q(parent=me) | Q(email=me.email)
+        ).values_list("code", flat=True))
+        lesson_codes = {matched.student_code} if matched.student_code else set()
+        lesson_codes.update(s.get("studentId") for s in (matched.roster or []) if s.get("studentId"))
+        lesson_codes.discard(None)
+        in_lesson = bool(my_codes & lesson_codes)
+        is_lesson_teacher = teacher and (
+            matched.teacher_id == me.id or matched.teacher_name == me.name)
+
+        if role != "observer":
+            if role == "teacher":
+                if not (staff or is_lesson_teacher):
+                    return Response({"error": "forbidden"}, status=403)
+            elif not (staff or is_lesson_teacher or in_lesson):
+                return Response({"error": "forbidden"}, status=403)
+        if matched.status in ("scheduled", "requested") and now >= matched.starts_at - timedelta(minutes=30):
+            matched.status = "live"
         if role != "observer":
             now_ms = ms_now()
             if role == "teacher":
                 matched.t_in = now_ms
             else:
                 matched.s_in = now_ms
-                who = str(d.get("studentId") or "")[:40] or matched.student_code
+                who = matched.student_code if matched.student_code in my_codes else ""
+                if not who:
+                    who = next((s.get("studentId") for s in (matched.roster or [])
+                                if s.get("studentId") in my_codes), "")
                 if who:
                     att = matched.attended or {}
                     if not att.get(who):
                         att[who] = 1
                         matched.attended = att
+                        # Idempotent: only increment once per lesson/student.
                         Admission.objects.filter(code=who).update(
-                            attendance=models.F("attendance") + 1)
+                            attendance=F("attendance") + 1)
+            matched.save()
+        elif matched.status == "live":
             matched.save()
         return Response({"ok": True, "matched": True,
                          "lesson": {"id": "L-%d" % matched.id, "course": matched.course,
@@ -1366,9 +1403,13 @@ class AssignmentViewSet(viewsets.ModelViewSet):
         code = str(d.get("studentId") or "")[:40]
         if not reg_owner(code):
             raise serializers.ValidationError("bad_student")
+        try:
+            due_ts = int(d.get("dueTs") or 0)
+        except (TypeError, ValueError):
+            raise serializers.ValidationError("bad_due_ts")
         a = serializer.save(student_code=code, title=str(d.get("title") or "")[:120] or "Homework",
                             desc=str(d.get("desc") or "")[:1000],
-                            due_ts=int(d.get("dueTs") or 0), status="assigned",
+                            due_ts=due_ts, status="assigned",
                             by=self.request.user.name)
         adm = reg_owner(code)
         if adm:
@@ -1446,7 +1487,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
     lookup_url_kwarg = "pk"
 
     def get_permissions(self):
-        if self.action in ("create", "update", "partial_update", "destroy"):
+        if self.action in ("create", "update", "partial_update", "destroy", "pay"):
             return [IsTeacherOrAdmin()]
         return [IsAuthenticated()]
 
@@ -1454,13 +1495,19 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         u = self.request.user
         qs = super().get_queryset()
         if u.role == "admin" or u.is_staff:
-            return qs[:200]
-        if u.role == "teacher":
+            scoped = qs
+        elif u.role == "teacher":
             names = {u.name}
             codes = set(Admission.objects.filter(teacher__in=names).values_list("code", flat=True))
-            return qs.filter(student_code__in=codes)[:200]
-        kids = list(u.children.values_list("id", flat=True)) + [u.id]
-        return qs.filter(student_id__in=kids)[:200]
+            scoped = qs.filter(student_code__in=codes)
+        else:
+            codes = set(Admission.objects.filter(
+                Q(user=u) | Q(parent=u) | Q(email=u.email)
+            ).values_list("code", flat=True))
+            scoped = qs.filter(Q(student=u) | Q(student_code__in=codes))
+        # Never slice here: detail actions call get_object(), which filters the
+        # queryset by `ref` and Django forbids filtering a sliced queryset.
+        return scoped[:200] if self.action == "list" else scoped
 
     def list(self, request, *args, **kwargs):
         return Response({"ok": True, "invoices": InvoiceSerializer(self.get_queryset(), many=True).data})
@@ -1483,50 +1530,89 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             due_ts = ms_now() + 7 * 86400000
         ref = str(d.get("id") or "")
         inv = Invoice.objects.filter(ref=ref).first() if ref else None
+        note = str(d.get("note") or "")[:300]
+        title = str(d.get("title") or "")[:120] or "Monthly fee"
+        admission_fee = bool(d.get("admission"))
+
+        def apply_family_discount():
+            """Recalculate on every save so updates cannot leave a stale discount."""
+            inv.discount_pct = 0
+            inv.family_kids = 0
+            inv.note = note
+            inv.amount = amount
+            if admission_fee:
+                return
+            s = SiteSettings.load()
+            pct = max(0, min(90, s.family_discount_pct))
+            need = max(2, min(20, s.family_discount_min_kids))
+            if pct <= 0:
+                return
+            fam_key = adm.parent_id or adm.user_id
+            kids = Admission.objects.filter(
+                Q(parent_id=fam_key) | Q(user_id=fam_key)).count()
+            if kids >= need:
+                inv.amount = max(1, round(amount * (100 - pct) / 100))
+                inv.discount_pct = pct
+                inv.family_kids = kids
+                inv.note = ((note + " " if note else "") +
+                            "Family discount %d%% applied (%d family admissions)."
+                            % (pct, kids))[:300]
+
         if inv:
             inv.student = adm.user
             inv.student_code = code
             inv.student_uid = adm.user_id
-            inv.title = str(d.get("title") or "")[:120] or "Monthly fee"
+            inv.title = title
             inv.amount = amount
             inv.due_ts = due_ts
-            inv.note = str(d.get("note") or "")[:300]
-            inv.admission = bool(d.get("admission"))
+            inv.admission = admission_fee
+            apply_family_discount()
             inv.save()
         else:
             inv = Invoice.objects.create(
                 student=adm.user, student_code=code, student_uid=adm.user_id,
-                title=str(d.get("title") or "")[:120] or "Monthly fee", amount=amount,
-                due_ts=due_ts, note=str(d.get("note") or "")[:300],
-                admission=bool(d.get("admission")), by=me.name)
-            if not d.get("admission"):
-                s = SiteSettings.load()
-                pct = max(0, min(90, s.family_discount_pct))
-                need = max(2, min(20, s.family_discount_min_kids))
-                if pct > 0:
-                    fam_key = adm.parent_id or adm.user_id
-                    kids = Admission.objects.filter(
-                        Q(parent_id=fam_key) | Q(user_id=fam_key)).count()
-                    if kids >= need:
-                        inv.amount = max(1, round(amount * (100 - pct) / 100))
-                        inv.discount_pct = pct
-                        inv.family_kids = kids
-                        inv.note = ((inv.note + " " if inv.note else "") +
-                                    "Family discount %d%% applied (%d family admissions)."
-                                    % (pct, kids))[:300]
-                        inv.save()
+                title=title, amount=amount, due_ts=due_ts, note=note,
+                admission=admission_fee, by=me.name)
+            apply_family_discount()
+            inv.save()
             notify(adm.user, "fee", "New fee: %s $%s for %s." % (inv.title, inv.amount, adm.user.name))
         return Response({"ok": True, "invoice": InvoiceSerializer(inv).data})
 
     @action(detail=True, methods=["post"])
-    def pay(self, request, pk=None):
+    def request_cash(self, request, pk=None):
+        """Parent/student asks to pay cash. Only staff can confirm receipt."""
         inv = self.get_object()
         me = request.user
-        if not (me.role in ("admin", "teacher") or owns_reg(me, inv.student_code)):
+        if not owns_reg(me, inv.student_code):
             return Response({"error": "forbidden"}, status=403)
+        if inv.status == "paid":
+            return Response({"error": "already_paid"}, status=400)
+        if inv.status == "pending_cash":
+            return Response({"ok": True, "invoice": InvoiceSerializer(inv).data})
+        inv.status = "pending_cash"
+        inv.note = (inv.note + " " if inv.note else "") + "Cash payment requested — awaiting confirmation."
+        inv.note = inv.note[:300]
+        inv.save()
+        notify_admins("fee", "Cash payment requested: %s $%s from %s."
+                      % (inv.ref, inv.amount, me.name))
+        return Response({"ok": True, "invoice": InvoiceSerializer(inv).data})
+
+    @action(detail=True, methods=["post"], permission_classes=[IsTeacherOrAdmin])
+    def pay(self, request, pk=None):
+        """Staff confirms manual payment (cash/bank/other). No gateway involved."""
+        inv = self.get_object()
+        method = str(request.data.get("method") or "").strip().lower()[:30]
+        if method not in ("cash", "bank", "other"):
+            return Response({"error": "bad_method"}, status=400)
+        if inv.status == "paid":
+            return Response({"error": "already_paid"}, status=400)
+        # Staff may confirm cash directly; a request is not mandatory.
         inv.status = "paid"
         inv.paid_at = timezone.now()
-        inv.method = str(request.data.get("method") or "")[:30] or "demo"
+        inv.method = method
+        if inv.note.startswith("Cash payment requested"):
+            inv.note = inv.note.replace("Cash payment requested — awaiting confirmation.",
+                                        "Cash received and confirmed.")[:300]
         inv.save()
         notify(inv.student, "fee", "Fee received: %s $%s (%s). Jazakum Allahu Khairan!"
                % (inv.title, inv.amount, inv.ref))
@@ -1630,6 +1716,8 @@ class MessageViewSet(viewsets.ModelViewSet):
             oid = num(with_uid)
         except (TypeError, ValueError):
             return Response({"error": "missing_fields"}, status=400)
+        if not isinstance(oid, int):
+            return Response({"error": "bad_id"}, status=400)
         msgs = list(Message.objects.filter(
             Q(sender=me, recipient_id=oid) | Q(sender_id=oid, recipient=me)
         ).order_by("created_at"))

@@ -87,7 +87,7 @@ if DATABASE_URL:
     DATABASES = {
         "default": dj_database_url.config(
             default=DATABASE_URL,
-            conn_max_age=600,
+            conn_max_age=60,
             ssl_require=True,
         )
     }
@@ -156,7 +156,7 @@ if ON_VERCEL:
             _regexes.append(_regex)
 CORS_ALLOWED_ORIGIN_REGEXES = _regexes
 
-CORS_ALLOW_ALL_ORIGINS = not (CORS_ALLOWED_ORIGINS or CORS_ALLOWED_ORIGIN_REGEXES) and DEBUG
+CORS_ALLOW_ALL_ORIGINS = False
 CSRF_TRUSTED_ORIGINS = list(CORS_ALLOWED_ORIGINS) + [
     "https://*.pages.dev",
     "https://*.safdar-isl08.workers.dev",
@@ -164,6 +164,17 @@ CSRF_TRUSTED_ORIGINS = list(CORS_ALLOWED_ORIGINS) + [
     BACKEND_ORIGIN,
     PREVIEW_ORIGIN,
 ]
+
+# HTTPS is terminated by Vercel. Trust its forwarded protocol header so
+# Django does not redirect HTTPS requests back to HTTP.
+if ON_VERCEL:
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    SECURE_SSL_REDIRECT = True
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
 
 LANGUAGE_CODE = "en-us"
 TIME_ZONE = "UTC"
