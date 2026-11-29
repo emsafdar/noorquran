@@ -9,6 +9,8 @@ from .models import (
     Attempt,
     Booking,
     Cert,
+    ClassRequest,
+    ClassSlot,
     Complaint,
     Course,
     Faq,
@@ -26,6 +28,7 @@ from .models import (
     SiteSettings,
     Slot,
     Step,
+    TeacherInterest,
     TeacherProfile,
     User,
 )
@@ -139,13 +142,22 @@ class PackageSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Package
-        fields = ["slug", "name", "price", "days", "class_len", "subjects",
-                  "reports", "support", "popular", "active"]
+        fields = ["slug", "name", "price", "days", "class_len", "duration_min",
+                  "subjects", "reports", "support", "popular", "active"]
+
+    def to_internal_value(self, data):
+        data = dict(data)
+        if "classLen" in data and "class_len" not in data:
+            data["class_len"] = data.pop("classLen")
+        if "durationMin" in data:
+            data["duration_min"] = data.pop("durationMin")
+        return super().to_internal_value(data)
 
     def to_representation(self, obj):
         data = super().to_representation(obj)
         data["id"] = obj.slug
         data["classLen"] = data.pop("class_len")
+        data["durationMin"] = data.pop("duration_min")
         return data
 
 
@@ -342,7 +354,7 @@ class PageSerializer(serializers.ModelSerializer):
 class AdmissionSerializer(serializers.ModelSerializer):
     class Meta:
         model = Admission
-        fields = ["code", "phone", "email", "course", "teacher", "slot", "age",
+        fields = ["code", "phone", "email", "course", "package", "teacher", "slot", "age",
                   "gender", "paid", "sabaq", "sabqi", "manzil", "attendance", "notes"]
 
     def to_representation(self, obj):
@@ -356,6 +368,9 @@ class AdmissionSerializer(serializers.ModelSerializer):
             "age": obj.age,
             "gender": obj.gender,
             "course": obj.course,
+            "package": obj.package.slug if obj.package_id else "",
+            "packageName": obj.package.name if obj.package_id else "",
+            "durationMin": obj.package.duration_min if obj.package_id else 30,
             "teacher": obj.teacher,
             "slot": obj.slot,
             "paid": obj.paid,
@@ -425,6 +440,72 @@ def norm_roster(roster):
             "name": s.get("name") or "",
         })
     return out
+
+
+class ClassRequestSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ClassRequest
+        fields = ["id", "course", "package", "duration_min", "preference",
+                  "preferred_teacher", "note", "status", "student_notified",
+                  "selected_slot", "assigned_teacher", "lesson", "created_at",
+                  "expires_at", "decided_at"]
+
+    def to_representation(self, obj):
+        req = self.context.get("request")
+        user = getattr(req, "user", None)
+        admin = bool(user and (getattr(user, "role", None) == "admin" or
+                               getattr(user, "is_staff", False)))
+        teacher = bool(user and getattr(user, "role", None) == "teacher")
+        slots = []
+        for slot in obj.slots.all():
+            interests = list(slot.interests.select_related("teacher"))
+            row = {
+                "id": "S-%d" % slot.id,
+                "startTs": slot.start_ts,
+                "durationMin": slot.duration_min,
+                "rank": slot.rank,
+                "teacherAvailable": bool(interests),
+            }
+            if admin:
+                row["interests"] = [{
+                    "teacher": i.teacher.name,
+                    "teacherUid": uid_of_id(i.teacher_id),
+                    "note": i.note,
+                    "status": i.status,
+                } for i in interests]
+            if teacher:
+                row["interestCount"] = len(interests)
+                row["myInterest"] = any(i.teacher_id == user.id for i in interests)
+            slots.append(row)
+        selected = "S-%d" % obj.selected_slot_id if obj.selected_slot_id else ""
+        out = {
+            "id": "CR-%d" % obj.id,
+            "studentId": obj.admission.code,
+            "studentName": obj.admission.user.name,
+            "course": obj.course,
+            "package": obj.package.slug if obj.package_id else "",
+            "packageName": obj.package.name if obj.package_id else "",
+            "durationMin": obj.duration_min,
+            "preference": obj.preference,
+            "preferredTeacher": obj.preferred_teacher,
+            "note": obj.note,
+            "status": obj.status,
+            "teacherAvailable": any(s["teacherAvailable"] for s in slots),
+            "studentNotified": obj.student_notified,
+            "slots": slots,
+            "selectedSlotId": selected,
+            "assignedTeacher": obj.assigned_teacher.name if obj.assigned_teacher_id else "",
+            "lessonId": ("L-%d" % obj.lesson_id) if obj.lesson_id else "",
+            "createdTs": ms(obj.created_at),
+            "expiresTs": ms(obj.expires_at),
+            "decidedTs": ms(obj.decided_at),
+            "canConfirm": bool(not admin and obj.status == "open" and
+                               any(s["teacherAvailable"] for s in slots)),
+            "canAssign": bool(admin and obj.status in ("open", "ready")),
+        }
+        if admin:
+            out["studentEmail"] = obj.admission.email or obj.student.email
+        return out
 
 
 class LessonSerializer(serializers.ModelSerializer):

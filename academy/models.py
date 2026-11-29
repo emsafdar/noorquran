@@ -125,6 +125,7 @@ class Package(models.Model):
     price = models.PositiveIntegerField(default=0)
     days = models.CharField(max_length=120, blank=True, default="")
     class_len = models.CharField(max_length=120, blank=True, default="")
+    duration_min = models.PositiveIntegerField(default=30)
     subjects = models.CharField(max_length=200, blank=True, default="")
     reports = models.CharField(max_length=200, blank=True, default="")
     support = models.CharField(max_length=200, blank=True, default="")
@@ -248,6 +249,8 @@ class Admission(models.Model):
     phone = models.CharField(max_length=30, blank=True, default="")
     email = models.CharField(max_length=80, blank=True, default="")
     course = models.CharField(max_length=60, blank=True, default="")
+    package = models.ForeignKey(
+        Package, null=True, blank=True, on_delete=models.SET_NULL, related_name="admissions")
     teacher = models.CharField(max_length=80, blank=True, default="")
     slot = models.CharField(max_length=60, blank=True, default="")
     age = models.CharField(max_length=10, blank=True, default="")
@@ -339,6 +342,85 @@ class Lesson(models.Model):
 
     def __str__(self):
         return "L-%d %s (%s)" % (self.id or 0, self.course, self.status)
+
+
+class ClassRequest(models.Model):
+    """Student availability request; teacher candidates stay private to admins."""
+
+    STATUS_CHOICES = [
+        ("open", "Open — collecting interest"),
+        ("ready", "Ready — slot confirmed"),
+        ("scheduled", "Scheduled"),
+        ("cancelled", "Cancelled"),
+        ("expired", "Expired"),
+    ]
+    PREFERENCE_CHOICES = [
+        ("any", "Any teacher"),
+        ("male", "Male teacher"),
+        ("female", "Female teacher"),
+        ("named", "Named teacher"),
+    ]
+    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="class_requests")
+    admission = models.ForeignKey(
+        Admission, on_delete=models.CASCADE, related_name="class_requests")
+    course = models.CharField(max_length=60, blank=True, default="")
+    package = models.ForeignKey(
+        Package, null=True, blank=True, on_delete=models.SET_NULL, related_name="class_requests")
+    duration_min = models.PositiveIntegerField(default=30)
+    preference = models.CharField(max_length=10, choices=PREFERENCE_CHOICES, default="any")
+    preferred_teacher = models.CharField(max_length=80, blank=True, default="")
+    note = models.CharField(max_length=300, blank=True, default="")
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default="open")
+    student_notified = models.BooleanField(default=False)
+    selected_slot = models.ForeignKey(
+        "ClassSlot", null=True, blank=True, on_delete=models.SET_NULL, related_name="selected_for")
+    assigned_teacher = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="assigned_class_requests")
+    lesson = models.ForeignKey(
+        Lesson, null=True, blank=True, on_delete=models.SET_NULL, related_name="class_request")
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    decided_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return "CR-%d %s (%s)" % (self.id or 0, self.admission.code, self.status)
+
+
+class ClassSlot(models.Model):
+    request = models.ForeignKey(ClassRequest, on_delete=models.CASCADE, related_name="slots")
+    start_ts = models.BigIntegerField()
+    duration_min = models.PositiveIntegerField(default=30)
+    rank = models.PositiveSmallIntegerField(default=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["rank", "id"]
+
+    def __str__(self):
+        return "S-%d" % (self.id or 0)
+
+
+class TeacherInterest(models.Model):
+    STATUS_CHOICES = [
+        ("interested", "Interested"),
+        ("accepted", "Accepted"),
+        ("declined", "Declined"),
+    ]
+    slot = models.ForeignKey(ClassSlot, on_delete=models.CASCADE, related_name="interests")
+    teacher = models.ForeignKey(User, on_delete=models.CASCADE, related_name="class_interests")
+    note = models.CharField(max_length=200, blank=True, default="")
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default="interested")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("slot", "teacher")
+
+    def __str__(self):
+        return "%s @ S-%d" % (self.teacher.name, self.slot_id)
 
 
 class Quiz(models.Model):

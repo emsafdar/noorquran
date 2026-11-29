@@ -19,6 +19,8 @@ from .models import (
     Attempt,
     Booking,
     Cert,
+    ClassRequest,
+    ClassSlot,
     Complaint,
     Course,
     Faq,
@@ -36,6 +38,7 @@ from .models import (
     SiteSettings,
     Slot,
     Step,
+    TeacherInterest,
     TeacherProfile,
     User,
 )
@@ -47,6 +50,7 @@ from .serializers import (
     AttemptSerializer,
     BookingSerializer,
     CertSerializer,
+    ClassRequestSerializer,
     ComplaintSerializer,
     CourseSerializer,
     FaqSerializer,
@@ -209,6 +213,80 @@ def reserve_teacher(course_name, start_ms, dur_min):
         if best is None or load < best_load:
             best, best_load = prof, load
     return best
+
+
+def resolve_package(value):
+    """Accept a package slug, id or display name."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    qs = Package.objects.filter(Q(slug=raw) | Q(name__iexact=raw))
+    if raw.isdigit():
+        qs = qs | Package.objects.filter(pk=int(raw))
+    return qs.first()
+
+
+def clamp_minutes(value, default=30):
+    try:
+        return max(15, min(180, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def duration_from_request(d, adm=None, default=30):
+    """Explicit override wins; otherwise inherit the selected package length."""
+    raw = d.get("durMin") or d.get("durationMin")
+    if raw not in (None, ""):
+        return clamp_minutes(raw, default)
+    pkg = resolve_package(d.get("packageId") or d.get("package"))
+    if not pkg and adm:
+        pkg = getattr(adm, "package", None)
+    return clamp_minutes(pkg.duration_min if pkg else default, default)
+
+
+def active_teachers_for_course(course_name):
+    """Published teachers with a real login, filtered by assigned course."""
+    wanted = norm_text(course_name)
+    out = []
+    qs = TeacherProfile.objects.filter(
+        active=True, user__role="teacher", user__is_active=True
+    ).select_related("user").prefetch_related("courses")
+    for prof in qs:
+        if prof.user and (not wanted or wanted in teacher_profile_courses(prof)):
+            out.append(prof.user)
+    return out
+
+
+def teacher_matches_course(teacher, course_name):
+    prof = TeacherProfile.objects.filter(user=teacher, active=True).first()
+    if not prof:
+        return False
+    wanted = norm_text(course_name)
+    return not wanted or wanted in teacher_profile_courses(prof)
+
+
+def teacher_load(teacher, start, dur_min):
+    end = start + timedelta(minutes=dur_min or 30)
+    return Lesson.objects.filter(
+        teacher=teacher, starts_at__lt=end,
+        starts_at__gt=start - timedelta(minutes=180),
+        status__in=("scheduled", "live", "requested")).count()
+
+
+def notify_family(cr, kind, text):
+    """Notify the student account and the parent once per family."""
+    seen = set()
+    for user in (cr.admission.user, cr.admission.parent):
+        if user and user.id not in seen:
+            notify(user, kind, text)
+            seen.add(user.id)
+
+
+def family_requests(user, qs):
+    q = Q(student=user) | Q(admission__user=user) | Q(admission__parent=user)
+    if getattr(user, "email", ""):
+        q = q | Q(admission__email__iexact=user.email)
+    return qs.filter(q).distinct()
 
 
 class ReviewThrottle(UserRateThrottle):
@@ -727,6 +805,10 @@ class AdmissionViewSet(viewsets.ModelViewSet):
         teacher = resolve_teacher(d.get("teacher"))
         if str(d.get("teacher") or "").strip() and not teacher:
             return Response({"error": "bad_teacher"}, status=400)
+        wanted_pkg = d.get("packageId") or d.get("package")
+        pkg = resolve_package(wanted_pkg)
+        if wanted_pkg not in (None, "") and not pkg:
+            return Response({"error": "bad_package"}, status=400)
         if adm:
             u = adm.user
             u.name = name
@@ -739,6 +821,8 @@ class AdmissionViewSet(viewsets.ModelViewSet):
                     setattr(adm, f, str(d[key])[:200])
             if "teacher" in d:
                 adm.teacher = teacher.name if teacher else ""
+            if "package" in d or "packageId" in d:
+                adm.package = pkg
             adm.save()
             return Response({"ok": True, "id": adm.code})
         email = str(d.get("email") or "")[:80].lower() or None
@@ -754,7 +838,7 @@ class AdmissionViewSet(viewsets.ModelViewSet):
             user=user, parent_name=str(d.get("parentName") or "")[:80],
             phone=str(d.get("phone") or "")[:30], email=email,
             age=str(d.get("age") or "")[:10], gender=str(d.get("gender") or "")[:16],
-            course=course, teacher=teacher.name if teacher else "",
+            course=course, package=pkg, teacher=teacher.name if teacher else "",
             slot=str(d.get("slot") or "")[:60], paid=True)
         notify_admins("admission", "New student added: %s (%s)" % (name, course))
         return Response({"ok": True, "id": adm.code})
@@ -988,6 +1072,348 @@ class AccountRequestViewSet(viewsets.ModelViewSet):
 
 # ---------------------------------------------------------------- lessons & classroom
 
+class ClassRequestViewSet(viewsets.ModelViewSet):
+    """Two-stage scheduling: student availability → teacher interest → private assignment."""
+
+    queryset = ClassRequest.objects.select_related(
+        "student", "admission", "admission__user", "admission__parent",
+        "package", "assigned_teacher", "selected_slot", "lesson",
+    ).prefetch_related("slots__interests__teacher").order_by("-created_at")
+    serializer_class = ClassRequestSerializer
+    http_method_names = ["get", "post", "delete", "head", "options"]
+
+    def get_permissions(self):
+        if self.action in ("assign", "destroy"):
+            return [IsAdmin()]
+        if self.action == "interest":
+            return [IsTeacherOrAdmin()]
+        return [IsAuthenticated()]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        u = self.request.user
+        if not u or not u.is_authenticated:
+            return qs.none()
+        if u.role == "admin" or u.is_staff:
+            return qs
+        if u.role == "teacher":
+            prof = TeacherProfile.objects.filter(user=u, active=True).first()
+            if not prof:
+                return qs.none()
+            names = teacher_profile_courses(prof)
+            course_q = Q()
+            for name in names:
+                course_q = course_q | Q(course__iexact=name)
+            return (qs.filter(status__in=("open", "ready")).filter(course_q).distinct()
+                    if names else qs.none())
+        if u.role in ("parent", "student"):
+            return family_requests(u, qs)
+        return qs.none()
+
+    def _expire_stale(self):
+        ClassRequest.objects.filter(
+            status__in=("open", "ready"), expires_at__lt=timezone.now(),
+        ).update(status="expired")
+
+    def list(self, request, *args, **kwargs):
+        self._expire_stale()
+        return Response({
+            "ok": True,
+            "requests": ClassRequestSerializer(self.get_queryset(), many=True,
+                                               context={"request": request}).data,
+        })
+
+    @action(detail=False, methods=["get"])
+    def mine(self, request):
+        return self.list(request)
+
+    @action(detail=False, methods=["get"])
+    def open(self, request):
+        return self.list(request)
+
+    def create(self, request, *args, **kwargs):
+        d = request.data
+        me = request.user
+        if me.role not in ("parent", "student", "admin"):
+            return Response({"error": "forbidden"}, status=403)
+        code = str(d.get("studentId") or "")[:40]
+        if code:
+            adm = reg_owner(code)
+            if not adm:
+                return Response({"error": "bad_student"}, status=400)
+            if me.role != "admin" and not owns_reg(me, code):
+                return Response({"error": "forbidden"}, status=403)
+        else:
+            adm = my_admission(me)
+            if not adm:
+                return Response({"error": "no_student"}, status=400)
+            code = adm.code
+        if ClassRequest.objects.filter(
+                admission=adm, status__in=("open", "ready")).exists():
+            return Response({"error": "already_open"}, status=400)
+
+        wanted_pkg = d.get("packageId") or d.get("package")
+        pkg = resolve_package(wanted_pkg) or adm.package
+        if wanted_pkg and not pkg:
+            return Response({"error": "bad_package"}, status=400)
+        course = str(d.get("course") or adm.course or "")[:60] or "Quran Class"
+        dur = clamp_minutes(pkg.duration_min if pkg else d.get("durMin"), 30)
+        pref = str(d.get("preference") or "any").lower()[:10]
+        if pref not in ("any", "male", "female", "named"):
+            pref = "any"
+        named = str(d.get("preferredTeacher") or "")[:80]
+        if pref == "named" and not named:
+            return Response({"error": "bad_teacher"}, status=400)
+
+        raw_slots = d.get("slots") or []
+        if not isinstance(raw_slots, list):
+            raw_slots = [raw_slots]
+        now = ms_now()
+        slots, seen = [], set()
+        for item in raw_slots[:4]:
+            value = item.get("startTs") if isinstance(item, dict) else item
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                continue
+            if value < now + 1800000 or value > now + 400 * 86400000:
+                return Response({"error": "bad_time"}, status=400)
+            if value in seen:
+                continue
+            seen.add(value)
+            slots.append(value)
+        if not 2 <= len(slots) <= 3:
+            return Response({"error": "need_two_or_three_slots"}, status=400)
+
+        for value in slots:
+            start = from_ms(value)
+            end = start + timedelta(minutes=dur)
+            clash = Lesson.objects.filter(
+                Q(student_code=code) | Q(student_uid=adm.user_id),
+                starts_at__lt=end, starts_at__gt=start - timedelta(minutes=30),
+                status__in=("scheduled", "live", "requested")).exists()
+            if clash:
+                return Response({"error": "slot_conflict"}, status=400)
+
+        earliest = min(from_ms(v) for v in slots)
+        expires = min(earliest, timezone.now() + timedelta(days=3))
+        cr = ClassRequest.objects.create(
+            student=adm.user, admission=adm, course=course, package=pkg,
+            duration_min=dur, preference=pref, preferred_teacher=named,
+            note=str(d.get("note") or "")[:300], expires_at=expires)
+        for rank, value in enumerate(slots, 1):
+            ClassSlot.objects.create(request=cr, start_ts=value,
+                                     duration_min=dur, rank=rank)
+        if pkg and adm.package_id != pkg.id:
+            adm.package = pkg
+            adm.save(update_fields=["package"])
+
+        notify_admins(
+            "availability",
+            "New availability request: %s (%s) • %s • %d min • %d slots."
+            % (adm.user.name, adm.code, course, dur, len(slots)))
+        reached = 0
+        for teacher in active_teachers_for_course(course):
+            notify(teacher, "availability",
+                   "New student availability: %s (%s) • %s • %d min. "
+                   "Open Availability and mark the slots you can teach."
+                   % (adm.user.name, adm.code, course, dur))
+            reached += 1
+        if not reached:
+            notify_admins("availability",
+                          "No published teacher for %s — assign one before confirming."
+                          % course)
+        data = ClassRequestSerializer(cr, context={"request": request}).data
+        return Response({"ok": True, "request": data}, status=201)
+
+    @action(detail=True, methods=["post"])
+    def interest(self, request, pk=None):
+        cr = self.get_object()
+        me = request.user
+        if not TeacherProfile.objects.filter(user=me, active=True).exists():
+            return Response({"error": "not_published"}, status=403)
+        if cr.status != "open":
+            return Response({"error": "not_open"}, status=400)
+        if not teacher_matches_course(me, cr.course):
+            return Response({"error": "course_mismatch"}, status=403)
+
+        raw = request.data.get("slotIds")
+        if raw is None:
+            raw = request.data.get("slots")
+        if not isinstance(raw, list):
+            raw = [raw]
+        wanted = set()
+        for value in raw:
+            parsed = num(value)
+            if isinstance(parsed, int):
+                wanted.add(parsed)
+        slots = [s for s in cr.slots.all() if s.id in wanted]
+        if not slots:
+            return Response({"error": "bad_slot"}, status=400)
+        note = str(request.data.get("note") or "")[:200]
+        for slot in slots:
+            TeacherInterest.objects.update_or_create(
+                slot=slot, teacher=me,
+                defaults={"status": "interested", "note": note})
+        if not cr.student_notified:
+            notify_family(
+                cr, "availability",
+                "Teachers are available for your requested times. Confirm one slot "
+                "in your portal (Availability); we assign the teacher privately.")
+            cr.student_notified = True
+            cr.save(update_fields=["student_notified"])
+        notify_admins(
+            "availability",
+            "%s is available for %d slot(s) of %s (%s)."
+            % (me.name, len(slots), cr.admission.user.name, cr.admission.code))
+        return Response({
+            "ok": True,
+            "request": ClassRequestSerializer(cr, context={"request": request}).data,
+        })
+
+    @action(detail=True, methods=["post"])
+    def confirm_slot(self, request, pk=None):
+        cr = self.get_object()
+        me = request.user
+        admin = me.role == "admin" or me.is_staff
+        if not (admin or cr.student_id == me.id or
+                owns_reg(me, cr.admission.code)):
+            return Response({"error": "forbidden"}, status=403)
+        if cr.status not in ("open", "ready"):
+            return Response({"error": "not_open"}, status=400)
+        parsed = num(request.data.get("slotId") or request.data.get("slot"))
+        slot = cr.slots.filter(pk=parsed).first() if isinstance(parsed, int) else None
+        if not slot:
+            return Response({"error": "bad_slot"}, status=400)
+        if not slot.interests.exists():
+            return Response({"error": "no_teacher_interest"}, status=400)
+        cr.selected_slot = slot
+        cr.status = "ready"
+        cr.save(update_fields=["selected_slot", "status"])
+        notify_admins(
+            "availability",
+            "%s confirmed %s for %s — assign a teacher from Availability."
+            % (cr.admission.user.name, slot.start_ts, cr.course))
+        for interest in slot.interests.select_related("teacher"):
+            notify(interest.teacher, "availability",
+                   "A family confirmed your slot for %s. Admin will confirm the assignment."
+                   % cr.course)
+        notify_family(
+            cr, "availability",
+            "Time confirmed (%d min). Admin is assigning your teacher; you will be "
+            "notified when the class is scheduled." % slot.duration_min)
+        return Response({
+            "ok": True,
+            "request": ClassRequestSerializer(cr, context={"request": request}).data,
+        })
+
+    def _pick_teacher(self, cr, slot):
+        candidates = []
+        for interest in slot.interests.filter(status="interested").select_related("teacher"):
+            teacher = interest.teacher
+            if teacher.is_active and teacher_matches_course(teacher, cr.course):
+                candidates.append(teacher)
+        if not candidates:
+            candidates = active_teachers_for_course(cr.course)
+        if cr.preference in ("male", "female"):
+            candidates = [t for t in candidates
+                          if norm_text(getattr(getattr(t, "profile", None), "gender", ""))
+                          == cr.preference]
+        if cr.preference == "named":
+            named = resolve_teacher(cr.preferred_teacher)
+            if named in candidates:
+                return named
+        if not candidates:
+            return None
+        start = from_ms(slot.start_ts)
+        return min(candidates, key=lambda t: teacher_load(t, start, slot.duration_min))
+
+    @action(detail=True, methods=["post"])
+    def assign(self, request, pk=None):
+        cr = self.get_object()
+        if cr.status in ("scheduled", "cancelled", "expired"):
+            return Response({"error": "bad_status"}, status=400)
+        slot = cr.selected_slot
+        if not slot:
+            parsed = num(request.data.get("slotId") or request.data.get("slot"))
+            slot = cr.slots.filter(pk=parsed).first() if isinstance(parsed, int) else None
+        if not slot:
+            return Response({"error": "need_slot"}, status=400)
+
+        raw_teacher = str(request.data.get("teacher") or
+                          request.data.get("teacherName") or "").strip()[:80]
+        force = bool(request.data.get("force"))
+        teacher, auto = None, False
+        if raw_teacher:
+            parsed = num(raw_teacher)
+            if str(raw_teacher).lower().startswith("u-") and isinstance(parsed, int):
+                teacher = User.objects.filter(
+                    pk=parsed, role="teacher", is_active=True,
+                    profile__active=True).first()
+            else:
+                teacher = resolve_teacher(raw_teacher)
+            if not teacher:
+                return Response({"error": "bad_teacher"}, status=400)
+        else:
+            teacher = self._pick_teacher(cr, slot)
+            auto = True
+            if not teacher:
+                return Response({"error": "no_teacher"}, status=400)
+
+        start = from_ms(slot.start_ts)
+        dur = clamp_minutes(slot.duration_min or cr.duration_min, 30)
+        if not force and teacher_load(teacher, start, dur):
+            return Response({"error": "teacher_busy"}, status=400)
+
+        adm = cr.admission
+        lesson = Lesson.objects.create(
+            lesson_type="individual", course=cr.course, teacher=teacher,
+            teacher_name=teacher.name, student_code=adm.code,
+            student_uid=adm.user_id, roster=[{
+                "studentId": adm.code, "studentUid": uid_of(adm.user),
+                "name": adm.user.name}],
+            room="class-temp", seats=2, starts_at=start, duration_min=dur,
+            status="scheduled", auto=auto, note=cr.note)
+        lesson.room = "class-%d" % lesson.id
+        lesson.save()
+        cr.status = "scheduled"
+        cr.assigned_teacher = teacher
+        cr.lesson = lesson
+        cr.decided_at = timezone.now()
+        cr.save(update_fields=["status", "assigned_teacher", "lesson", "decided_at"])
+        if adm:
+            if cr.package_id and adm.package_id != cr.package_id:
+                adm.package = cr.package
+            adm.teacher = teacher.name
+            adm.save()
+        notify(teacher, "lesson", "Class assigned to you: %s on %s (%d min)."
+               % (cr.course, start, dur))
+        notify_family(
+            cr, "lesson",
+            "Class scheduled: %s with %s at %s (%d min). Open Classes for the Join button."
+            % (cr.course, teacher.name, start, dur))
+        return Response({
+            "ok": True,
+            "lesson": LessonSerializer(lesson).data,
+            "request": ClassRequestSerializer(cr, context={"request": request}).data,
+        }, status=201)
+
+    @action(detail=True, methods=["post"])
+    def cancel(self, request, pk=None):
+        cr = self.get_object()
+        me = request.user
+        admin = me.role == "admin" or me.is_staff
+        if not (admin or cr.student_id == me.id or owns_reg(me, cr.admission.code)):
+            return Response({"error": "forbidden"}, status=403)
+        if cr.status in ("scheduled", "cancelled", "expired"):
+            return Response({"error": "bad_status"}, status=400)
+        cr.status = "cancelled"
+        cr.save(update_fields=["status"])
+        notify_admins("availability", "%s cancelled an availability request (%s)."
+                      % (cr.admission.user.name, cr.admission.code))
+        return Response({"ok": True})
+
+
 def lesson_editable(lesson):
     """No edits/deletes once a class has opened (or finished)."""
     if lesson.status not in ("scheduled", "requested"):
@@ -1101,10 +1527,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         now = ms_now()
         if not start_ms or start_ms < now - 86400000 or start_ms > now + 400 * 86400000:
             return Response({"error": "bad_time"}, status=400)
-        try:
-            dur = max(15, min(180, int(d.get("durMin") or 30)))
-        except (TypeError, ValueError):
-            dur = 30
+        dur = duration_from_request(d, adm)
         auto = False
         if not teacher and me.role == "teacher":
             teacher, teacher_name = me, me.name
@@ -1169,10 +1592,7 @@ class LessonViewSet(viewsets.ModelViewSet):
             start_ms = 0
         if not start_ms or start_ms < ms_now() - 3600000 or start_ms > ms_now() + 400 * 86400000:
             return Response({"error": "bad_time"}, status=400)
-        try:
-            dur = max(15, min(180, int(d.get("durMin") or 30)))
-        except (TypeError, ValueError):
-            dur = 30
+        dur = duration_from_request(d, adm)
         course = str(d.get("course") or "")[:60] or (adm.course if adm else "") or "Quran Class"
         teacher = resolve_teacher(adm.teacher) if adm else None
         auto = False

@@ -186,21 +186,28 @@ small loader such as `python-dotenv`. Never commit `.env.local`.
 4. Register students/parents. Admissions and progress are visible only to the
    account owner, their teacher and admins — a phone number or student ID alone
    does not unlock records.
-5. After a student registration, use this flow:
-   1. **Admin → Students → Edit**: choose the assigned teacher (only published
-      teachers with a login appear). The student list shows “teacher TBD” until
-      this is done.
-   2. **Admin → Students → Schedule class** (or **Admin → Classes**): pick the
-      student, course, date and time. Leaving Teacher blank uses the student's
-      assigned teacher; if none is assigned, the backend auto-reserves the
-      least-busy published teacher for that course (case-insensitive).
-   3. If nobody is free, the class is saved as `requested` and admins are
-      notified. Assign a teacher from **Classes → Confirm**; a class is never
-      left “scheduled” without a real teacher.
-   4. The teacher and family receive notifications. The Join button only
-      appears from 30 minutes before the start until 30 minutes after the end.
-   Parents/students can also request a class themselves from **Classes**; the
-   same assigned-teacher-first, auto-reserve-second logic applies.
+5. After a student registration, the normal flow is **Availability → interest
+   → private assignment** (all in the portal's **Classes** tab):
+   1. The family opens **Availability** and sends **2–3 preferred time slots**
+      (plus an optional teacher preference and note). Package choice sets the
+      class length — e.g. 30 min for a 30-minute plan — and is snapshotted into
+      the request. Admins and published teachers matching the course are
+      notified; families are not shown candidate teacher names.
+   2. Teachers open **Availability** and mark the slots they can teach. The
+      family is notified only that “teachers are available” — no name is
+      exposed until the final assignment.
+   3. The family confirms one of the offered slots. Admins see the interested
+      teachers privately and may assign **any published teacher**, not just an
+      interested one. The family sees only the final teacher's name.
+   4. Admin/system assignment creates a normal scheduled `Lesson` in both the
+      student and teacher panels, with the selected time and package duration,
+      notifies both sides, and the Join button appears 30 minutes before the
+      start. A class is never left “scheduled” without a real teacher.
+   Direct scheduling still works for staff: **Admin → Students → Schedule
+   class** uses the assigned teacher first, then auto-reserves the least-busy
+   published teacher for the course; if nobody is free it stays `requested`
+   until assigned from **Classes → Confirm**. When no `durMin` override is
+   given, direct bookings also inherit the student's package length.
 
 ---
 
@@ -254,7 +261,7 @@ Base URL: `/api/`. Login returns a token — send it as
 | getContent (settings nested + all lists + kpis) | GET /api/content/ |
 | saveSettings (nested `{contact,fees,trial,hero,site,kpis}`) | PUT /api/settings/ (admin) |
 | listCourses/saveCourse/deleteCourse | GET /api/courses/, POST, PATCH/DELETE /api/courses/:slug/ (create: `id` accepted as slug) |
-| packages (full list incl. hidden) | /api/packages/ (same pattern) |
+| packages (full list incl. hidden; `durationMin` sets class length) | /api/packages/ (same pattern) |
 | listReviews (full list)/saveReview/deleteReview | /api/reviews/ (same pattern, `r-` ids) |
 | **submitReview** (parents/students only) | POST /api/reviews/submit/ (throttled 5/hour, saved hidden) |
 | faqs/slots/steps/news (full lists)/pages | /api/faqs/, /api/slots/, /api/steps/, /api/news/ (`f-`/`s-`/`h-`/`n-` ids), PUT /api/pages/:slug/ |
@@ -262,6 +269,7 @@ Base URL: `/api/`. Login returns a token — send it as
 | saveReg/deleteReg/updateProgress/getProgress | POST /api/admissions/save/ (`{ok,id}`), DELETE /api/admissions/remove/?code=, POST /api/admissions/update_progress/, GET /api/admissions/progress_value/?studentId= |
 | bookTrial/listBookings/decideBooking | POST /api/bookings/ (public → `{ok,id}`), GET /api/bookings/ (`{ok,total,bookings}`), POST /api/bookings/:ref/decide/ |
 | fileRequest/listRequests/decideRequest | POST /api/requests/, GET /api/requests/, POST /api/requests/:id/decide/ |
+| availability: create/list/interest/confirm_slot/assign/cancel | /api/class_requests/ (`CR-` ids); POST `/:id/interest/`, `/:id/confirm_slot/`, `/:id/assign/`, `/:id/cancel/` — candidate teachers stay admin-only |
 | scheduleLesson/requestLesson/confirmLesson/cancelLesson/listLessons | /api/lessons/... (`L-` ids), GET /api/lessons/?from=&to=, POST /api/lessons/mark_attendance/, GET /api/lessons/live_rooms/ |
 | saveQuiz/listQuizzes/submitQuiz/myAttempts | /api/quizzes/, POST /api/quizzes/:id/submit/, GET /api/attempts/?studentId= |
 | saveAssignment/listAssignments/submitAssignment/gradeAssignment | /api/assignments/ + POST .../:id/submit\|grade/ |

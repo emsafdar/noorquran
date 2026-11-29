@@ -13,7 +13,10 @@ from django.utils import timezone
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
-from .models import AccountRequest, Admission, Cert, Course, Invoice, Lesson, TeacherProfile, User
+from .models import (
+    AccountRequest, Admission, Cert, ClassRequest, ClassSlot, Course, Invoice, Lesson,
+    Notification, Package, TeacherInterest, TeacherProfile, User,
+)
 from .routing import websocket_urlpatterns
 
 
@@ -263,6 +266,170 @@ class StudentOnboardingTests(TestCase):
         lesson.refresh_from_db()
         self.assertEqual(lesson.teacher_id, self.teacher.id)
         self.assertEqual(lesson.status, "scheduled")
+
+
+class ClassRequestFlowTests(TestCase):
+    def setUp(self):
+        self.admin = make_user("admin@example.com", "admin", "Admin", is_staff=True)
+        self.teacher = make_user("teacher@example.com", "teacher", "Teacher One")
+        self.other = make_user("other@example.com", "teacher", "Teacher Two")
+        self.waiting = make_user("waiting@example.com", "teacher", "Waiting Teacher")
+        self.parent = make_user("parent@example.com", "parent", "Parent")
+        self.student = make_user("student@example.com", "student", "Child",
+                                 parent=self.parent)
+        self.course = Course.objects.create(name="Noorani Qaida")
+        self.pkg = Package.objects.create(name="Starter", slug="starter",
+                                          price=30, class_len="30 min class",
+                                          duration_min=30)
+        self.profile = TeacherProfile.objects.create(user=self.teacher, active=True)
+        self.profile.courses.set([self.course])
+        self.other_profile = TeacherProfile.objects.create(user=self.other, active=True)
+        self.other_profile.courses.set([self.course])
+        self.adm = Admission.objects.create(
+            user=self.student, parent=self.parent, course=self.course.name,
+            email=self.parent.email, package=self.pkg)
+        base = timezone.now() + timedelta(days=1)
+        self.slots = [int((base + timedelta(hours=h)).timestamp() * 1000)
+                      for h in (1, 2, 3)]
+        self.parent_client = APIClient()
+        self.parent_client.force_authenticate(self.parent)
+        self.student_client = APIClient()
+        self.student_client.force_authenticate(self.student)
+        self.teacher_client = APIClient()
+        self.teacher_client.force_authenticate(self.teacher)
+        self.admin_client = APIClient()
+        self.admin_client.force_authenticate(self.admin)
+
+    def make_request(self):
+        return self.parent_client.post("/api/class_requests/", {
+            "studentId": self.adm.code, "course": self.course.name,
+            "package": self.pkg.slug, "preference": "any",
+            "note": "Beginner, please be patient",
+            "slots": self.slots[:2],
+        }, format="json")
+
+    def test_availability_submission_notifies_teacher_without_exposing_candidates(self):
+        res = self.make_request()
+        self.assertEqual(res.status_code, 201)
+        cr = ClassRequest.objects.get(pk=res.json()["request"]["id"].split("-")[1])
+        self.assertEqual(cr.status, "open")
+        self.assertEqual(cr.duration_min, 30)
+        self.assertEqual(cr.slots.count(), 2)
+        self.assertEqual(res.json()["request"]["durationMin"], 30)
+        self.assertNotIn("interests", res.json()["request"]["slots"][0])
+        self.assertTrue(Notification.objects.filter(
+            user=self.teacher, kind="availability",
+            text__contains=self.student.name).exists())
+        self.assertTrue(Notification.objects.filter(
+            user=self.admin, kind="availability").exists())
+
+    def test_teacher_interest_notifies_family_without_a_teacher_name(self):
+        res = self.make_request()
+        cr_id = res.json()["request"]["id"].split("-")[1]
+        slot_id = ClassSlot.objects.filter(request_id=cr_id).first().id
+        res = self.teacher_client.post(
+            "/api/class_requests/%s/interest/" % cr_id,
+            {"slotIds": ["S-%d" % slot_id], "note": "Free at this time"},
+            format="json")
+        self.assertEqual(res.status_code, 200)
+        cr = ClassRequest.objects.get(pk=cr_id)
+        self.assertTrue(cr.student_notified)
+        self.assertTrue(TeacherInterest.objects.filter(
+            slot_id=slot_id, teacher=self.teacher).exists())
+        note = Notification.objects.filter(user=self.student, kind="availability").last()
+        self.assertIsNotNone(note)
+        self.assertNotIn(self.teacher.name, note.text)
+        self.assertTrue(Notification.objects.filter(
+            user=self.admin, text__contains=self.teacher.name).exists())
+
+    def test_confirm_then_assign_creates_a_lesson_in_both_panels(self):
+        cr_id = self.make_request().json()["request"]["id"].split("-")[1]
+        slot_id = ClassSlot.objects.filter(request_id=cr_id).first().id
+        self.teacher_client.post("/api/class_requests/%s/interest/" % cr_id,
+                                 {"slotIds": [slot_id]}, format="json")
+        confirm = self.parent_client.post(
+            "/api/class_requests/%s/confirm_slot/" % cr_id,
+            {"slotId": "S-%d" % slot_id}, format="json")
+        self.assertEqual(confirm.status_code, 200)
+        self.assertEqual(confirm.json()["request"]["status"], "ready")
+        assign = self.admin_client.post(
+            "/api/class_requests/%s/assign/" % cr_id,
+            {"teacher": self.teacher.name}, format="json")
+        self.assertEqual(assign.status_code, 201)
+        lesson_id = assign.json()["lesson"]["id"].split("-")[1]
+        lesson = Lesson.objects.get(pk=lesson_id)
+        self.assertEqual(lesson.teacher_id, self.teacher.id)
+        self.assertEqual(lesson.student_uid, self.student.id)
+        self.assertEqual(lesson.duration_min, 30)
+        self.assertEqual(lesson.status, "scheduled")
+        self.assertTrue(lesson.room.startswith("class-"))
+        cr = ClassRequest.objects.get(pk=cr_id)
+        self.assertEqual(cr.status, "scheduled")
+        self.assertEqual(cr.lesson_id, lesson.id)
+        self.adm.refresh_from_db()
+        self.assertEqual(self.adm.teacher, self.teacher.name)
+        self.assertTrue(Notification.objects.filter(
+            user=self.teacher, kind="lesson").exists())
+        self.assertTrue(Notification.objects.filter(
+            user=self.student, kind="lesson").exists())
+        student_view = APIClient()
+        student_view.force_authenticate(self.student)
+        teacher_view = APIClient()
+        teacher_view.force_authenticate(self.teacher)
+        self.assertIn(lesson_id,
+                      [x["id"].split("-")[1] for x in
+                       student_view.get("/api/lessons/").json()["lessons"]])
+        self.assertIn(lesson_id,
+                      [x["id"].split("-")[1] for x in
+                       teacher_view.get("/api/lessons/").json()["lessons"]])
+
+    def test_unpublished_teacher_cannot_show_interest(self):
+        cr_id = self.make_request().json()["request"]["id"].split("-")[1]
+        client = APIClient()
+        client.force_authenticate(self.waiting)
+        res = client.post("/api/class_requests/%s/interest/" % cr_id,
+                          {"slotIds": [1]}, format="json")
+        self.assertIn(res.status_code, (403, 404))
+        self.assertFalse(TeacherInterest.objects.filter(teacher=self.waiting).exists())
+
+    def test_other_family_cannot_see_the_request(self):
+        cr_id = self.make_request().json()["request"]["id"].split("-")[1]
+        other_parent = make_user("otherparent@example.com", "parent", "Other Parent")
+        client = APIClient()
+        client.force_authenticate(other_parent)
+        self.assertEqual(client.get("/api/class_requests/%s/" % cr_id).status_code, 404)
+        self.assertEqual(client.get("/api/class_requests/").json()["requests"], [])
+
+    def test_admin_can_assign_an_interested_or_uninterested_teacher(self):
+        cr_id = self.make_request().json()["request"]["id"].split("-")[1]
+        slot_id = ClassSlot.objects.filter(request_id=cr_id).first().id
+        res = self.admin_client.post("/api/class_requests/%s/assign/" % cr_id, {
+            "slotId": slot_id, "teacher": self.other.name,
+        }, format="json")
+        self.assertEqual(res.status_code, 201)
+        lesson = Lesson.objects.get(pk=res.json()["lesson"]["id"].split("-")[1])
+        self.assertEqual(lesson.teacher_id, self.other.id)
+
+    def test_two_or_three_slots_are_required(self):
+        res = self.parent_client.post("/api/class_requests/", {
+            "studentId": self.adm.code, "package": self.pkg.slug,
+            "slots": self.slots[:1],
+        }, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.json()["error"], "need_two_or_three_slots")
+
+    def test_direct_schedule_uses_package_duration_without_override(self):
+        long_pkg = Package.objects.create(
+            name="Long Session", slug="long-session", price=50, duration_min=45)
+        self.adm.package = long_pkg
+        self.adm.save(update_fields=["package"])
+        res = self.admin_client.post("/api/lessons/schedule/", {
+            "studentId": self.adm.code, "course": self.course.name,
+            "startTs": self.slots[0],
+        }, format="json")
+        self.assertEqual(res.status_code, 201)
+        lesson = Lesson.objects.get(pk=res.json()["lesson"]["id"].split("-")[1])
+        self.assertEqual(lesson.duration_min, 45)
 
 
 class LessonPermissionTests(TestCase):

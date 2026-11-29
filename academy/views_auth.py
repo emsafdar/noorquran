@@ -98,6 +98,16 @@ def notify_admins(kind, text):
         notify(u, kind, text)
 
 
+def resolve_package(value):
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    qs = Package.objects.filter(Q(slug=raw) | Q(name__iexact=raw))
+    if raw.isdigit():
+        qs = qs | Package.objects.filter(pk=int(raw))
+    return qs.first()
+
+
 def teacher_login_name(user):
     prof = getattr(user, "profile", None)
     return user.name
@@ -178,14 +188,15 @@ class FamilySignupView(APIView):
             email=email, password=password, name=name,
             phone=(request.data.get("phone") or "")[:30], role="student")
         course = (request.data.get("course") or "")[:60] or "Noorani Qaida"
+        pkg = resolve_package(request.data.get("package") or request.data.get("packageId"))
         adm = Admission.objects.create(
             user=user, parent_name="", phone=user.phone,
-            course=course, age=(request.data.get("age") or "")[:10],
+            course=course, package=pkg, age=(request.data.get("age") or "")[:10],
             gender=(request.data.get("gender") or "")[:16])
         notify(user, "admission",
-               "Admission created. Student ID: %s (%s). Next: admin assigns a teacher in "
-               "Admin → Students, then schedules your first class in Admin → Classes (or you can "
-               "request one there). Use the Student ID to join class." % (adm.code, course))
+               "Admission created. Student ID: %s (%s). Next: send 2–3 preferred times in "
+               "Availability. Teachers show interest, you confirm a slot, admin assigns a teacher, "
+               "then it appears in Classes. Join opens 30 min before class." % (adm.code, course))
         notify_admins("admission", "New self registration: %s (%s)." % (name, course))
         token, _ = Token.objects.get_or_create(user=user)
         return Response({"ok": True, "token": token.key, "user": UserSerializer(user).data,
@@ -201,14 +212,15 @@ class FamilySignupView(APIView):
             email=email, password=kid.get("password") or password,
             name=name, role="student", parent=parent)
         course = (kid.get("course") or "")[:60] or "Noorani Qaida"
+        pkg = resolve_package(kid.get("package") or kid.get("packageId"))
         adm = Admission.objects.create(
             user=user, parent=parent, parent_name=parent.name, phone=parent.phone,
-            course=course, age=(kid.get("age") or "")[:10],
+            course=course, package=pkg, age=(kid.get("age") or "")[:10],
             gender=(kid.get("gender") or "")[:16])
         notify(parent, "admission",
-               "Admission created for %s. Student ID: %s (%s). Admin will assign a teacher and "
-               "schedule the first class; you can also request one from Classes."
-               % (name, adm.code, course))
+               "Admission created for %s. Student ID: %s (%s). Send 2–3 preferred times in "
+               "Availability; teachers show interest, you confirm a slot, then admin assigns "
+               "the teacher. The class appears in Classes." % (name, adm.code, course))
         return {"id": adm.code, "name": name, "course": course}
 
 
@@ -228,6 +240,7 @@ class AddChildView(APIView):
         if len(password) < 4:
             return Response({"error": "weak_child_password"}, status=400)
         course = (request.data.get("course") or "")[:60] or "Noorani Qaida"
+        pkg = resolve_package(request.data.get("package") or request.data.get("packageId"))
         email = ("%s+%s@child.local" % (request.user.email.split("@")[0],
                                         secrets.token_hex(3))).lower()
         user = User.objects.create_user(
@@ -235,13 +248,13 @@ class AddChildView(APIView):
             role="student", parent=request.user)
         adm = Admission.objects.create(
             user=user, parent=request.user, parent_name=request.user.name,
-            phone=request.user.phone, course=course,
+            phone=request.user.phone, course=course, package=pkg,
             age=(request.data.get("age") or "")[:10],
             gender=(request.data.get("gender") or "")[:16])
         notify(request.user, "admission",
-               "Admission created for %s. Student ID: %s (%s). %s logs in with this Student ID "
-               "+ your password. Admin will assign a teacher and schedule the first class; you can "
-               "also request one from Classes."
+               "Admission created for %s. Student ID: %s (%s). %s logs in with Student ID + "
+               "this password. Send 2–3 preferred times in Availability; after teacher interest "
+               "and your confirmation, admin assigns the teacher."
                % (name, adm.code, course, name))
         notify_admins("admission", "New child admission: %s (%s) under parent %s."
                       % (name, course, request.user.name))
