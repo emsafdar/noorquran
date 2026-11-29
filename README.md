@@ -75,11 +75,11 @@ No Docker, servers or containers are involved — these are managed services.
 | `DJANGO_SECRET_KEY` | Long random string (generate one) |
 | `DJANGO_DEBUG` | `0` |
 | `DJANGO_ALLOWED_HOSTS` | `your-project.vercel.app,your-custom-domain.com` |
-| `CORS_ALLOWED_ORIGINS` | Your Cloudflare frontend, e.g. `https://late-pine-4c0b.safdar-isl08.workers.dev` (already allowed by default) |
+| `CORS_ALLOWED_ORIGINS` | Your Cloudflare frontend, e.g. `https://round-flower-0b9a.safdar-isl08.workers.dev` (already allowed by default) |
 | `DATABASE_URL` | PostgreSQL connection string from step 2.2 |
 | `REDIS_URL` | `rediss://...` connection string from step 2.2 |
 
-The frontend `https://late-pine-4c0b.safdar-isl08.workers.dev` is built into
+The frontend `https://round-flower-0b9a.safdar-isl08.workers.dev` is built into
 `settings.py`, so it works without setting `CORS_ALLOWED_ORIGINS`. If left empty
 on Vercel, `https://*.pages.dev` is allowed too for previews. Set the variable
 only if you add more frontend origins; the built-in one is always kept.

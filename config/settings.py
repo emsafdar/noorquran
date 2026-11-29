@@ -137,7 +137,7 @@ REST_FRAMEWORK = {
 # --- Browser access -------------------------------------------------------
 # The deployed Cloudflare frontend. Stored without a trailing slash because
 # CORS/CSRF origins must be scheme://host (optionally :port).
-FRONTEND_ORIGIN = "https://late-pine-4c0b.safdar-isl08.workers.dev"
+FRONTEND_ORIGIN = "https://round-flower-0b9a.safdar-isl08.workers.dev"
 
 _cors = [o.strip().rstrip("/") for o in os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
 if not _cors and ON_VERCEL:
