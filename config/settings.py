@@ -21,10 +21,17 @@ DEBUG = os.environ.get("DJANGO_DEBUG", "0" if ON_VERCEL else "1") == "1"
 BACKEND_HOST = "noorquran-flame.vercel.app"
 BACKEND_ORIGIN = "https://" + BACKEND_HOST
 
+# Vercel preview deployments get a new hostname per build (the hash changes).
+# The wildcard covers all of them; the exact host below is the current preview.
+VERCEL_HOST_SUFFIX = ".vercel.app"
+PREVIEW_HOST = "noorquran-l9t5x1uz2-muhammad-safdars-projects.vercel.app"
+PREVIEW_ORIGIN = "https://" + PREVIEW_HOST
+
 _default_hosts = ".vercel.app" if ON_VERCEL else "*"
 ALLOWED_HOSTS = [h.strip() for h in os.environ.get("DJANGO_ALLOWED_HOSTS", _default_hosts).split(",")]
-if BACKEND_HOST not in ALLOWED_HOSTS:
-    ALLOWED_HOSTS.append(BACKEND_HOST)
+for _host in (VERCEL_HOST_SUFFIX, BACKEND_HOST, PREVIEW_HOST):
+    if _host not in ALLOWED_HOSTS:
+        ALLOWED_HOSTS.append(_host)
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -141,10 +148,10 @@ if FRONTEND_ORIGIN not in _cors:
 CORS_ALLOWED_ORIGINS = _cors
 CORS_ALLOW_ALL_ORIGINS = not CORS_ALLOWED_ORIGINS and DEBUG
 CSRF_TRUSTED_ORIGINS = list(CORS_ALLOWED_ORIGINS) + [
-    "https://*.vercel.app" if ON_VERCEL else None,
+    "https://*.vercel.app",
     BACKEND_ORIGIN,
+    PREVIEW_ORIGIN,
 ]
-CSRF_TRUSTED_ORIGINS = [o for o in CSRF_TRUSTED_ORIGINS if o]
 
 LANGUAGE_CODE = "en-us"
 TIME_ZONE = "UTC"
