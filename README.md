@@ -78,6 +78,9 @@ No Docker, servers or containers are involved — these are managed services.
 | `CORS_ALLOWED_ORIGINS` | Your Cloudflare frontend, e.g. `https://noorquran-frontend.safdar-isl08.workers.dev` (already allowed by default) |
 | `DATABASE_URL` | PostgreSQL connection string from step 2.2 |
 | `REDIS_URL` | `rediss://...` connection string from step 2.2 |
+| `BREVO_API_KEY` | Brevo API key with sending permission (password reset email) |
+| `BREVO_SENDER_EMAIL` | The single sender address you verified in Brevo |
+| `BREVO_SENDER_NAME` | Optional display name, default `Noor-E-Quran` |
 
 The frontend `https://noorquran-frontend.safdar-isl08.workers.dev` is built into
 `settings.py`. On Vercel, `https://*.safdar-isl08.workers.dev` and
@@ -98,7 +101,7 @@ vercel env pull          # writes .env.local (git-ignored)
 python manage.py createsuperuser
 ```
 
-Or sign up once through the app — the first account becomes admin.
+Anonymous signup was removed; only the admin creates other accounts.
 
 Set your frontend config to the Vercel URL:
 
@@ -106,6 +109,33 @@ Set your frontend config to the Vercel URL:
 window.NQ_API_BASE = "https://your-project.vercel.app";
 window.NQ_WS_BASE  = "wss://your-project.vercel.app";
 ```
+
+### 2.4b Password-reset email (Brevo free tier)
+
+The reset code is no longer returned in the API response or printed in logs —
+it is emailed to the account address. Brevo's free plan is enough (300 emails/day,
+no credit card) and works from Vercel because it uses HTTPS, not SMTP ports.
+
+1. Create a free account at <https://www.brevo.com>.
+2. In Brevo, add a **sender** (Settings → Senders & domains → Add a sender) and
+   verify it from your inbox. A normal Gmail address works; you do **not** need
+   to own a domain or set up DNS.
+3. Generate an API key (profile menu → SMTP & API → API Keys → Generate a new
+   API key) with sending permission. Treat it like a password.
+4. Add these Vercel environment variables and redeploy:
+
+   ```text
+   BREVO_API_KEY=...             # the key from step 3
+   BREVO_SENDER_EMAIL=...        # exactly the verified sender from step 2
+   BREVO_SENDER_NAME=Noor-E-Quran
+   ```
+
+Without them, `POST /api/auth/request-reset/` returns `email_unavailable` (503)
+for every caller and no code is created. With them, the response is always
+`{ "ok": true }` and never reveals whether the email has an account.
+
+Codes expire in 15 minutes (`RESET_CODE_MINUTES`), are stored only as a hash,
+allow 5 verification attempts, and are rate-limited per account and per IP.
 
 ### 2.5 WebSocket notes on Vercel
 

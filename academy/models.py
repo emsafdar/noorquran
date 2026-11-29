@@ -489,7 +489,9 @@ class Notification(models.Model):
 
 class PasswordReset(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE)
-    code = models.CharField(max_length=16)
+    # Stores a Django password hash of the emailed code, never the code itself.
+    code = models.CharField(max_length=128)
     expires_at = models.DateTimeField()
     used = models.BooleanField(default=False)
+    attempts = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)

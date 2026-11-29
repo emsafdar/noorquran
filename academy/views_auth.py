@@ -8,6 +8,8 @@ import secrets
 
 from asgiref import sync
 from channels.layers import get_channel_layer
+from django.conf import settings
+from django.contrib.auth.hashers import check_password, make_password
 from django.db.models import Avg, Q
 from django.utils import timezone
 from rest_framework import status, viewsets
@@ -45,6 +47,7 @@ from .models import (
     TeacherProfile,
     User,
 )
+from .emailer import EmailDeliveryError, send_password_reset_email
 from .permissions import IsAdmin, IsParentOrStudent, IsTeacherOrAdmin
 from .serializers import (
     AccountRequestSerializer,
@@ -303,28 +306,57 @@ class UpdateProfileView(APIView):
 
 
 class RequestResetView(APIView):
+    """Send a one-time code by email. Responses never reveal account existence."""
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "reset_request"
 
     def post(self, request):
         email = (request.data.get("email") or "").strip().lower()
         if not email:
             return Response({"error": "missing_email"}, status=400)
-        u = User.objects.filter(email=email).first() if email else None
-        # Demo parity with the previous server: the reset code is returned
-        # (and logged) so the user can complete the flow on screen.
-        # Wire a real SMS/WhatsApp sender before production.
+        # Check configuration before looking up the account so this error is
+        # identical for every caller and cannot be used to enumerate users.
+        if not settings.BREVO_API_KEY or not settings.BREVO_SENDER_EMAIL:
+            return Response({"error": "email_unavailable"}, status=503)
+
+        u = User.objects.filter(email__iexact=email, is_active=True).first()
         if not u:
             return Response({"ok": True})
+
+        now = timezone.now()
+        if PasswordReset.objects.filter(
+            user=u, created_at__gte=now - timezone.timedelta(seconds=60)
+        ).exists():
+            return Response({"ok": True})  # simple per-account cooldown
+
+        # Only the newest code is usable; requesting a new one invalidates old codes.
+        PasswordReset.objects.filter(user=u, used=False).update(used=True)
         code = "".join(secrets.choice("0123456789") for _ in range(6))
-        PasswordReset.objects.create(
-            user=u, code=code,
-            expires_at=timezone.now() + timezone.timedelta(minutes=30))
-        print("RESET CODE for %s: %s" % (email, code))
-        return Response({"ok": True, "demoCode": code})
+        pr = PasswordReset.objects.create(
+            user=u,
+            code=make_password(code),
+            expires_at=now + timezone.timedelta(minutes=settings.RESET_CODE_MINUTES),
+        )
+        try:
+            send_password_reset_email(u.email, code, u.name)
+        except EmailDeliveryError:
+            pr.used = True
+            pr.save(update_fields=["used"])
+            notify_admins(
+                "email",
+                "Password-reset email failed to send. Check BREVO_API_KEY / "
+                "BREVO_SENDER_EMAIL in the Vercel environment.",
+            )
+        # Same response whether or not the account existed or delivery worked.
+        return Response({"ok": True})
 
 
 class ConfirmResetView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "reset_confirm"
+    MAX_ATTEMPTS = 5
 
     def post(self, request):
         email = (request.data.get("email") or "").strip().lower()
@@ -334,20 +366,29 @@ class ConfirmResetView(APIView):
             return Response({"error": "missing_fields"}, status=400)
         if len(pw) < 6:
             return Response({"error": "weak_password"}, status=400)
-        pr = (PasswordReset.objects
-              .filter(user__email=email, code=code, used=False,
-                      expires_at__gt=timezone.now())
-              .order_by("-created_at").first())
-        if not pr:
-            return Response({"error": "bad_code"}, status=400)
-        pr.user.set_password(pw)
-        pr.user.save()
-        pr.used = True
-        pr.save()
-        Token.objects.filter(user=pr.user).delete()
-        token = Token.objects.create(user=pr.user)
-        return Response({"ok": True, "token": token.key,
-                         "user": UserSerializer(pr.user).data})
+
+        u = User.objects.filter(email__iexact=email).first()
+        row = None
+        if u and len(code) == 6 and code.isdigit():
+            row = (PasswordReset.objects
+                   .filter(user=u, used=False, expires_at__gt=timezone.now())
+                   .order_by("-created_at").first())
+        if row and row.attempts < self.MAX_ATTEMPTS and check_password(code, row.code):
+            u.set_password(pw)
+            u.save()
+            PasswordReset.objects.filter(user=u, used=False).update(used=True)
+            Token.objects.filter(user=u).delete()
+            token = Token.objects.create(user=u)
+            return Response({"ok": True, "token": token.key,
+                             "user": UserSerializer(u).data})
+        if row:
+            row.attempts += 1
+            row.save(update_fields=["attempts"])
+            if row.attempts >= self.MAX_ATTEMPTS:
+                row.used = True
+                row.save(update_fields=["used"])
+        # One generic error for unknown email, wrong code, expiry, and lockout.
+        return Response({"error": "bad_code"}, status=400)
 
 
 class SetupNeededView(APIView):
