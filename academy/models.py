@@ -375,6 +375,8 @@ class ClassRequest(models.Model):
 
     STATUS_CHOICES = [
         ("open", "Open - collecting interest"),
+        ("awaiting_student_slot", "Awaiting student slot selection"),
+        ("awaiting_student_approval", "Awaiting student teacher approval"),
         ("ready", "Ready - slot confirmed"),
         ("scheduled", "Scheduled"),
         ("cancelled", "Cancelled"),
@@ -399,7 +401,7 @@ class ClassRequest(models.Model):
     preference = models.CharField(max_length=10, choices=PREFERENCE_CHOICES, default="any")
     preferred_teacher = models.CharField(max_length=80, blank=True, default="")
     note = models.CharField(max_length=300, blank=True, default="")
-    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default="open")
+    status = models.CharField(max_length=32, choices=STATUS_CHOICES, default="open")
     student_notified = models.BooleanField(default=False)
     selected_slot = models.ForeignKey(
         "ClassSlot", null=True, blank=True, on_delete=models.SET_NULL, related_name="selected_for")
@@ -411,6 +413,7 @@ class ClassRequest(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     expires_at = models.DateTimeField(null=True, blank=True)
     decided_at = models.DateTimeField(null=True, blank=True)
+    rejected_teachers = models.JSONField(default=list, blank=True)
 
     class Meta:
         ordering = ["-created_at"]

@@ -1602,12 +1602,23 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         if not (admin or cr.student_id == me.id or
                 owns_reg(me, cr.admission.code)):
             return Response({"error": "forbidden"}, status=403)
-        if cr.status not in ("open", "ready"):
+        if cr.status not in ("open", "ready", "awaiting_student_slot"):
             return Response({"error": "not_open"}, status=400)
         parsed = num(request.data.get("slotId") or request.data.get("slot"))
         slot = cr.slots.filter(pk=parsed).first() if isinstance(parsed, int) else None
         if not slot:
             return Response({"error": "bad_slot"}, status=400)
+        if cr.status == "awaiting_student_slot":
+            # Student picks one of the admin-assigned teacher's interested slots
+            if not cr.assigned_teacher_id:
+                return Response({"error": "no_teacher"}, status=400)
+            if not TeacherInterest.objects.filter(slot=slot, teacher_id=cr.assigned_teacher_id, status="interested").exists():
+                return Response({"error": "teacher_not_available"}, status=400)
+            cr.selected_slot = slot
+            cr.status = "ready"
+            cr.save(update_fields=["selected_slot", "status"])
+            # finalize by assigning the pre-selected teacher to selected slot
+            return self.assign(request, pk=pk)
         if not slot.interests.exists():
             return Response({"error": "no_teacher_interest"}, status=400)
         cr.selected_slot = slot
@@ -1629,6 +1640,52 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             "ok": True,
             "request": ClassRequestSerializer(cr, context={"request": request}).data,
         })
+
+    @action(detail=True, methods=["post"])
+    def confirm_teacher(self, request, pk=None):
+        cr = self.get_object()
+        me = request.user
+        admin = me.role == "admin" or me.is_staff
+        if not (admin or cr.student_id == me.id or owns_reg(me, cr.admission.code)):
+            return Response({"error": "forbidden"}, status=403)
+        if cr.status != "awaiting_student_approval":
+            return Response({"error": "bad_status"}, status=400)
+        approve = str(request.data.get("approve", "true")).lower() not in ("false","0","no")
+        if not approve:
+            rejected = list(cr.rejected_teachers or [])
+            if cr.assigned_teacher_id and cr.assigned_teacher_id not in rejected:
+                rejected.append(cr.assigned_teacher_id)
+            cr.rejected_teachers = rejected
+            cr.status = "open"
+            cr.assigned_teacher = None
+            cr.selected_slot = None
+            cr.save(update_fields=["status","assigned_teacher","selected_slot","rejected_teachers"])
+            notify_admins("availability", "%s rejected proposed teacher for %s (%s). Please assign another teacher." % (cr.admission.user.name, cr.course, cr.admission.code))
+            return Response({"ok": True, "request": ClassRequestSerializer(cr, context={"request": request}).data})
+        # approved - move to ready and finalize assignment with selected teacher/slot
+        cr.status = "ready"
+        cr.save(update_fields=["status"])
+        if not cr.selected_slot_id and not cr.slots.exists():
+            adm = cr.admission
+            inv = None
+            if cr.package_mode == "custom":
+                existing = Invoice.objects.filter(student=adm.user, student_code=adm.code, status__in=("unpaid","pending_cash","paid")).order_by("-created_at").first()
+                if not existing or existing.status == "paid":
+                    snap = cr.package_snapshot if isinstance(cr.package_snapshot, dict) else {}
+                    from .models import Package as Pkg
+                    temp = Pkg(name=snap.get("name") or "Custom package", price=int(snap.get("price") or 0), days=snap.get("days") or "", classLen=snap.get("classLen") or "", duration_min=clamp_minutes(snap.get("durationMin") or cr.duration_min, 30), reports=snap.get("reports") or "Custom schedule", support=snap.get("support") or "")
+                    inv = create_package_invoice(adm, temp, by_name=request.user.name, note_extra="Custom package voucher generated after student approved teacher.")
+                    notify_family(cr, "fee_voucher", "Fee voucher %s ($%s) generated for %s. Admin will schedule the class." % (inv.ref, inv.amount, adm.user.name))
+            elif cr.package_mode == "fixed" and cr.package_id:
+                inv = Invoice.objects.filter(student=adm.user, student_code=adm.code, package=cr.package, status__in=("unpaid","pending_cash","paid")).order_by("-created_at").first()
+                if not inv:
+                    inv = create_package_invoice(adm, cr.package, by_name=request.user.name)
+                    notify_family(cr, "fee_voucher", "Fee voucher %s ($%s) generated for %s. Admin will schedule the class." % (inv.ref, inv.amount, adm.user.name))
+            if inv and cr.assigned_teacher_id:
+                notify(cr.assigned_teacher, "fee_wait", "Student %s (%s) approved you. Fee voucher %s ($%s) is waiting for payment." % (adm.user.name, adm.code, inv.ref, inv.amount))
+            notify_admins("availability", "%s approved proposed teacher for %s (%s). Voucher generated/pending; schedule a slot." % (cr.admission.user.name, cr.course, cr.admission.code))
+            return Response({"ok": True, "request": ClassRequestSerializer(cr, context={"request": request}).data})
+        return self.assign(request, pk=pk)
 
     def _pick_teacher(self, cr, slot):
         candidates = []
@@ -1656,6 +1713,23 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         cr = self.get_object()
         if cr.status in ("scheduled", "cancelled", "expired"):
             return Response({"error": "bad_status"}, status=400)
+
+        raw_teacher = str(request.data.get("teacher") or
+                          request.data.get("teacherName") or "").strip()[:80]
+        force = bool(request.data.get("force"))
+        teacher = None
+        auto = False
+        if raw_teacher:
+            parsed = num(raw_teacher)
+            if str(raw_teacher).lower().startswith("u-") and isinstance(parsed, int):
+                teacher = User.objects.filter(
+                    pk=parsed, role="teacher", is_active=True,
+                    profile__active=True).first()
+            else:
+                teacher = resolve_teacher(raw_teacher)
+            if not teacher:
+                return Response({"error": "bad_teacher"}, status=400)
+
         slot = cr.selected_slot
         if not slot:
             parsed = num(request.data.get("slotId") or request.data.get("slot"))
@@ -1671,28 +1745,43 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 slot = ClassSlot.objects.create(request=cr, start_ts=start_ms, duration_min=dur0, rank=(cr.slots.count() + 1))
                 cr.selected_slot = slot
                 cr.save(update_fields=["selected_slot"])
+
+        # New availability flow: if admin picked a teacher, route by that teacher's interested slots.
+        if teacher and not slot:
+            interested_slots = list(ClassSlot.objects.filter(request=cr, interests__teacher=teacher, interests__status="interested").order_by("rank", "id").distinct())
+            if len(interested_slots) > 1:
+                cr.assigned_teacher = teacher
+                cr.status = "awaiting_student_slot"
+                cr.selected_slot = None
+                cr.save(update_fields=["assigned_teacher", "status", "selected_slot"])
+                notify_family(cr, "availability", "A teacher was selected for %s. Please choose one of the teacher's available timeslots to generate your fee voucher." % cr.course)
+                notify(teacher, "availability", "Admin selected you for %s (%s). Waiting for student to confirm one of your available slots." % (cr.admission.user.name, cr.course))
+                return Response({"ok": True, "request": ClassRequestSerializer(cr, context={"request": request}).data})
+            if len(interested_slots) == 1:
+                slot = interested_slots[0]
+                cr.selected_slot = slot
+                cr.save(update_fields=["selected_slot"])
+            else:
+                # Registered/no-slot-chosen teacher: student must approve/reject teacher.
+                cr.assigned_teacher = teacher
+                cr.status = "awaiting_student_approval"
+                cr.selected_slot = None
+                cr.save(update_fields=["assigned_teacher", "status", "selected_slot"])
+                notify_family(cr, "availability", "A teacher was proposed for %s. Please approve or reject the teacher in your portal." % cr.course)
+                notify(teacher, "availability", "Admin proposed you for %s (%s). Waiting for student approval." % (cr.admission.user.name, cr.course))
+                return Response({"ok": True, "request": ClassRequestSerializer(cr, context={"request": request}).data})
+
         if not slot:
             return Response({"error": "need_slot"}, status=400)
 
-        raw_teacher = str(request.data.get("teacher") or
-                          request.data.get("teacherName") or "").strip()[:80]
-        force = bool(request.data.get("force"))
-        teacher, auto = None, False
-        if raw_teacher:
-            parsed = num(raw_teacher)
-            if str(raw_teacher).lower().startswith("u-") and isinstance(parsed, int):
-                teacher = User.objects.filter(
-                    pk=parsed, role="teacher", is_active=True,
-                    profile__active=True).first()
+        if not teacher:
+            if cr.assigned_teacher_id and cr.status in ("awaiting_student_slot", "awaiting_student_approval", "ready"):
+                teacher = cr.assigned_teacher
             else:
-                teacher = resolve_teacher(raw_teacher)
-            if not teacher:
-                return Response({"error": "bad_teacher"}, status=400)
-        else:
-            teacher = self._pick_teacher(cr, slot)
-            auto = True
-            if not teacher:
-                return Response({"error": "no_teacher"}, status=400)
+                teacher = self._pick_teacher(cr, slot)
+                auto = True
+                if not teacher:
+                    return Response({"error": "no_teacher"}, status=400)
 
         start = from_ms(slot.start_ts)
         dur = clamp_minutes(slot.duration_min or cr.duration_min, 30)

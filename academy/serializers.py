@@ -489,6 +489,7 @@ class ClassRequestSerializer(serializers.ModelSerializer):
                                getattr(user, "is_staff", False)))
         teacher = bool(user and getattr(user, "role", None) == "teacher")
         slots = []
+        teacher_interest_map = {}
         for slot in obj.slots.all():
             interests = list(slot.interests.select_related("teacher"))
             row = {
@@ -496,7 +497,9 @@ class ClassRequestSerializer(serializers.ModelSerializer):
                 "startTs": slot.start_ts,
                 "durationMin": slot.duration_min,
                 "rank": slot.rank,
+                "label": slot.rank,
                 "teacherAvailable": bool(interests),
+                "forAssignedTeacher": bool(obj.assigned_teacher_id and any(i.teacher_id == obj.assigned_teacher_id for i in interests)),
             }
             if admin:
                 row["interests"] = [{
@@ -508,9 +511,16 @@ class ClassRequestSerializer(serializers.ModelSerializer):
             if teacher:
                 row["interestCount"] = len(interests)
                 row["myInterest"] = any(i.teacher_id == user.id for i in interests)
+            for i in interests:
+                tm = teacher_interest_map.setdefault(i.teacher_id, {"id": i.teacher_id, "name": i.teacher.name, "uid": uid_of_id(i.teacher_id), "slotIds": [], "slotLabels": []})
+                sid = "S-%d" % slot.id
+                if sid not in tm["slotIds"]:
+                    tm["slotIds"].append(sid)
+                    tm["slotLabels"].append("timeslot%d" % slot.rank)
             slots.append(row)
         selected = "S-%d" % obj.selected_slot_id if obj.selected_slot_id else ""
         snap = obj.package_snapshot if isinstance(obj.package_snapshot, dict) else {}
+        assigned_teacher_name = obj.assigned_teacher.name if obj.assigned_teacher_id else ""
         out = {
             "id": "CR-%d" % obj.id,
             "studentId": obj.admission.code,
@@ -530,15 +540,54 @@ class ClassRequestSerializer(serializers.ModelSerializer):
             "studentNotified": obj.student_notified,
             "slots": slots,
             "selectedSlotId": selected,
-            "assignedTeacher": obj.assigned_teacher.name if obj.assigned_teacher_id else "",
+            "assignedTeacher": assigned_teacher_name,
+            "assignedTeacherUid": uid_of_id(obj.assigned_teacher_id) if obj.assigned_teacher_id else "",
             "lessonId": ("L-%d" % obj.lesson_id) if obj.lesson_id else "",
             "createdTs": ms(obj.created_at),
             "expiresTs": ms(obj.expires_at),
             "decidedTs": ms(obj.decided_at),
             "canConfirm": bool(not admin and obj.status == "open" and
                                any(s["teacherAvailable"] for s in slots)),
-            "canAssign": bool(admin and obj.status in ("open", "ready")),
+            "canAssign": bool(admin and obj.status in ("open", "ready", "awaiting_student_slot", "awaiting_student_approval")),
+            "canConfirmTeacher": bool(not admin and obj.status == "awaiting_student_approval"),
+            "canSelectTeacherSlot": bool(not admin and obj.status == "awaiting_student_slot"),
         }
+        if admin:
+            from .models import TeacherProfile as TP
+            rejected = set(obj.rejected_teachers or [])
+            q = TP.objects.filter(active=True, user__is_active=True, user__role="teacher").select_related("user")
+            course_teachers = []
+            for tp in q:
+                courses = tp.courses if isinstance(tp.courses, list) else []
+                if not courses or not obj.course or obj.course in courses:
+                    course_teachers.append(tp.user)
+            if not course_teachers:
+                course_teachers = [tp.user for tp in q]
+            teacher_options = []
+            for t in course_teachers:
+                if t.id in rejected:
+                    continue
+                tm = teacher_interest_map.get(t.id)
+                slot_ids = tm["slotIds"] if tm else []
+                slot_labels = tm["slotLabels"] if tm else []
+                label = t.name
+                if slot_labels:
+                    label = "%s (%s)" % (t.name, ") (".join(slot_labels))
+                else:
+                    label = "%s (registered - no slot choosen)" % t.name
+                teacher_options.append({
+                    "id": uid_of_id(t.id),
+                    "name": t.name,
+                    "label": label,
+                    "interested": bool(tm),
+                    "slotIds": slot_ids,
+                    "slotLabels": slot_labels,
+                })
+            teacher_options.sort(key=lambda x: (0 if x["interested"] else 1, -len(x["slotIds"]), x["name"].lower()))
+            out["teacherOptions"] = teacher_options
+            out["studentEmail"] = obj.admission.email or obj.student.email
+        out["rejectedTeacherIds"] = [uid_of_id(i) for i in (obj.rejected_teachers or []) if i]
+        return out
         if admin:
             out["studentEmail"] = obj.admission.email or obj.student.email
         return out
