@@ -75,15 +75,15 @@ No Docker, servers or containers are involved — these are managed services.
 | `DJANGO_SECRET_KEY` | Long random string (generate one) |
 | `DJANGO_DEBUG` | `0` |
 | `DJANGO_ALLOWED_HOSTS` | `your-project.vercel.app,your-custom-domain.com` |
-| `CORS_ALLOWED_ORIGINS` | Your Cloudflare frontend, e.g. `https://round-flower-0b9a.safdar-isl08.workers.dev` (already allowed by default) |
+| `CORS_ALLOWED_ORIGINS` | Your Cloudflare frontend, e.g. `https://noorquran-frontend.safdar-isl08.workers.dev` (already allowed by default) |
 | `DATABASE_URL` | PostgreSQL connection string from step 2.2 |
 | `REDIS_URL` | `rediss://...` connection string from step 2.2 |
 
-The frontend `https://round-flower-0b9a.safdar-isl08.workers.dev` is built into
-`settings.py`. On Vercel, `https://*.pages.dev` is also always allowed, so a
-Cloudflare Pages Git deployment works without changing this variable. Set
-`CORS_ALLOWED_ORIGINS` only if you add another frontend origin; the built-in
-origins are always kept.
+The frontend `https://noorquran-frontend.safdar-isl08.workers.dev` is built into
+`settings.py`. On Vercel, `https://*.safdar-isl08.workers.dev` and
+`https://*.pages.dev` are also always allowed, so GitHub-connected Cloudflare
+deployments work without changing this variable. Set `CORS_ALLOWED_ORIGINS`
+only if you add another frontend origin; the built-in origins are always kept.
 
 4. **Deploy.** `build.py` applies migrations to the hosted database during the
    build. Static admin files are collected by Vercel automatically.

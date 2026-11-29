@@ -137,7 +137,7 @@ REST_FRAMEWORK = {
 # --- Browser access -------------------------------------------------------
 # The deployed Cloudflare frontend. Stored without a trailing slash because
 # CORS/CSRF origins must be scheme://host (optionally :port).
-FRONTEND_ORIGIN = "https://round-flower-0b9a.safdar-isl08.workers.dev"
+FRONTEND_ORIGIN = "https://noorquran-frontend.safdar-isl08.workers.dev"
 
 _cors = [o.strip().rstrip("/") for o in os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
 if FRONTEND_ORIGIN not in _cors:
@@ -145,17 +145,21 @@ if FRONTEND_ORIGIN not in _cors:
 CORS_ALLOWED_ORIGINS = _cors
 
 # django-cors-headers does not support wildcards in CORS_ALLOWED_ORIGINS.
-# Use a regex for Cloudflare Pages Git deployments (new *.pages.dev URLs).
+# Use regexes for dynamic Cloudflare deployment hostnames.
 _regexes = [r.strip() for r in os.environ.get("CORS_ALLOWED_ORIGIN_REGEXES", "").split(",") if r.strip()]
 if ON_VERCEL:
-    _pages_regex = r"^https://[a-z0-9-]+\.pages\.dev$"
-    if _pages_regex not in _regexes:
-        _regexes.append(_pages_regex)
+    for _regex in (
+        r"^https://[a-z0-9-]+\.pages\.dev$",
+        r"^https://[a-z0-9-]+\.safdar-isl08\.workers\.dev$",
+    ):
+        if _regex not in _regexes:
+            _regexes.append(_regex)
 CORS_ALLOWED_ORIGIN_REGEXES = _regexes
 
 CORS_ALLOW_ALL_ORIGINS = not (CORS_ALLOWED_ORIGINS or CORS_ALLOWED_ORIGIN_REGEXES) and DEBUG
 CSRF_TRUSTED_ORIGINS = list(CORS_ALLOWED_ORIGINS) + [
     "https://*.pages.dev",
+    "https://*.safdar-isl08.workers.dev",
     "https://*.vercel.app",
     BACKEND_ORIGIN,
     PREVIEW_ORIGIN,
