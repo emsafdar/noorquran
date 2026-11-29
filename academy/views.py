@@ -1360,25 +1360,76 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         if not isinstance(raw_slots, list):
             raw_slots = [raw_slots]
 
-        # Custom package request: label/time preferences, admin arranges teacher; voucher after assignment.
-        if custom or (not pkg and raw_slots and isinstance(raw_slots[0], dict) and not raw_slots[0].get("startTs")):
-            custom_slots = normalize_custom_slots(raw_slots, dur)
-            if len(custom_slots) < 3:
+        # Custom package request: student sends 3 concrete preferred slots.
+        # Teachers mark interest per slot; admin assigns interested teacher; voucher generated after assignment.
+        if custom:
+            custom_labels = normalize_custom_slots(raw_slots, dur)
+            now = ms_now()
+            slots, seen = [], set()
+            for item in raw_slots[:4]:
+                value = item.get("startTs") if isinstance(item, dict) else item
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if value < now + 1800000 or value > now + 400 * 86400000:
+                    return Response({"error": "bad_time"}, status=400)
+                if value in seen:
+                    continue
+                seen.add(value)
+                slots.append(value)
+            if len(slots) < 3:
+                if custom_labels and len(custom_labels) >= 3 and not slots:
+                    # Legacy label-only custom request: keep it, but admin must set concrete slot at assignment.
+                    snap = {"id":"custom","name":"Custom package","price":0,"courseId":"","courseName":course,"durationMin":dur,"slots":custom_labels,"custom":True}
+                    adm.package = None
+                    adm.package_mode = "custom"
+                    adm.package_snapshot = snap
+                    adm.custom_slots = custom_labels
+                    adm.course = course
+                    adm.save(update_fields=["package","package_mode","package_snapshot","custom_slots","course"])
+                    cr = ClassRequest.objects.create(
+                        student=adm.user, admission=adm, course=course, package=None,
+                        duration_min=dur, preference=pref, preferred_teacher=named,
+                        note=str(d.get("note") or "")[:300], package_mode="custom",
+                        package_snapshot=snap, timetable=custom_labels, status="open")
+                    notify_admins("package_request", "Custom package request: %s (%s, %s) needs teacher arrangement." % (adm.user.name, adm.code, course))
+                    notify_family(cr, "package_request", "Custom package submitted. Admin will arrange teacher availability; fee voucher will be generated after assignment.")
+                    return Response({"ok": True, "request": ClassRequestSerializer(cr, context={"request": request}).data}, status=201)
                 return Response({"error": "custom_slots_required"}, status=400)
-            snap = {"id":"custom","name":"Custom package","price":0,"courseId":"","courseName":course,"durationMin":dur,"slots":custom_slots,"custom":True}
+            for value in slots:
+                start = from_ms(value)
+                end = start + timedelta(minutes=dur)
+                clash = Lesson.objects.filter(
+                    Q(student_code=code) | Q(student_uid=adm.user_id),
+                    starts_at__lt=end, starts_at__gt=start - timedelta(minutes=30),
+                    status__in=("scheduled", "live", "requested")).exists()
+                if clash:
+                    return Response({"error": "slot_conflict"}, status=400)
+            snap_slots = custom_labels if len(custom_labels) == len(slots) else []
+            snap = {"id":"custom","name":"Custom package","price":0,"courseId":"","courseName":course,"durationMin":dur,"slots":snap_slots,"custom":True}
             adm.package = None
             adm.package_mode = "custom"
             adm.package_snapshot = snap
-            adm.custom_slots = custom_slots
+            adm.custom_slots = snap_slots
             adm.course = course
             adm.save(update_fields=["package","package_mode","package_snapshot","custom_slots","course"])
+            earliest = min(from_ms(v) for v in slots)
+            expires = min(earliest, timezone.now() + timedelta(days=3))
             cr = ClassRequest.objects.create(
                 student=adm.user, admission=adm, course=course, package=None,
                 duration_min=dur, preference=pref, preferred_teacher=named,
                 note=str(d.get("note") or "")[:300], package_mode="custom",
-                package_snapshot=snap, timetable=custom_slots, status="open")
-            notify_admins("package_request", "Custom package request: %s (%s, %s) needs teacher arrangement." % (adm.user.name, adm.code, course))
-            notify_family(cr, "package_request", "Custom package submitted. Admin will arrange teacher availability; fee voucher will be generated after assignment.")
+                package_snapshot=snap, timetable=snap_slots, status="open", expires_at=expires)
+            for rank, value in enumerate(slots, 1):
+                ClassSlot.objects.create(request=cr, start_ts=value, duration_min=dur, rank=rank)
+            notify_admins("availability", "New custom availability request: %s (%s) • %s • %d min • %d slots. Voucher after assignment." % (adm.user.name, adm.code, course, dur, len(slots)))
+            reached = 0
+            for teacher in active_teachers_for_course(course):
+                notify(teacher, "availability", "New student availability: %s (%s) • %s • %d min. Open Availability and mark slots you can teach." % (adm.user.name, adm.code, course, dur))
+                reached += 1
+            if not reached:
+                notify_admins("availability", "No published teacher for %s — assign one before confirming." % course)
             return Response({"ok": True, "request": ClassRequestSerializer(cr, context={"request": request}).data}, status=201)
 
         # Fixed package: use configured timetable slots when present.

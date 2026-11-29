@@ -302,15 +302,17 @@ class SignupPackageFlowTests(TestCase):
         c=APIClient()
         bad=c.post("/api/auth/family-signup/", {"kind":"self","name":"Kid2","email":"kid2@example.com","password":"secret12","course":self.course.name,"customPackage":True,"customSlots":[{"label":"Mon 5pm"}]}, format="json")
         self.assertEqual(bad.status_code, 400)
-        ok=c.post("/api/auth/family-signup/", {"kind":"self","name":"Kid3","email":"kid3@example.com","password":"secret12","course":self.course.name,"customPackage":True,"customSlots":[{"label":"Mon 5pm"},{"label":"Wed 5pm"},{"label":"Fri 5pm"}], "durationMin":45}, format="json")
+        now=int(timezone.now().timestamp()*1000)
+        slots=[now+36*3600000, now+60*3600000, now+84*3600000]
+        ok=c.post("/api/auth/family-signup/", {"kind":"self","name":"Kid3","email":"kid3@example.com","password":"secret12","course":self.course.name,"customPackage":True,"customSlots":[{"startTs":slots[0]},{"startTs":slots[1]},{"startTs":slots[2]}], "durationMin":45}, format="json")
         self.assertEqual(ok.status_code, 200)
         st=ok.json()["students"][0]
         self.assertFalse(st["invoiceRef"])
         adm=Admission.objects.get(code=st["id"])
         self.assertEqual(adm.package_mode, "custom")
-        self.assertEqual(len(adm.custom_slots), 3)
         cr=ClassRequest.objects.get(admission=adm)
         self.assertEqual(cr.package_mode, "custom")
+        self.assertEqual(cr.slots.count(), 3)
         self.assertEqual(Invoice.objects.filter(student_code=adm.code).count(), 0)
 
 

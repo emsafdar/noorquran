@@ -252,32 +252,47 @@ def setup_admission_package(adm, course_name, package_id=None, custom=False, cus
     course = resolve_course(course_name) or Course.objects.filter(name__iexact=str(course_name or "").strip()).first()
     adm.course = course.name if course else str(course_name or adm.course or "")[:60]
     if custom:
-        slots = normalize_custom_slots(custom_slots or [], duration_min or 30)
-        if len(slots) < 3:
+        norm_slots = normalize_custom_slots(custom_slots or [], duration_min or 30)
+        ts_slots = []
+        seen_ts = set()
+        now_ms = int(timezone.now().timestamp() * 1000)
+        for item in (custom_slots or [])[:7]:
+            value = item.get("startTs") if isinstance(item, dict) else item
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                continue
+            if value < now_ms + 1800000 or value > now_ms + 400 * 86400000 or value in seen_ts:
+                continue
+            seen_ts.add(value)
+            ts_slots.append(value)
+        if len(norm_slots) < 3 and len(ts_slots) < 3:
             return None, "custom_slots_required"
+        dur = max(15, min(180, int(duration_min or 30)))
+        snap_slots = norm_slots if norm_slots else [{"label": "Preferred slot %d" % (i + 1), "startTs": ts, "durationMin": dur} for i, ts in enumerate(ts_slots)]
         snap = {
             "id": "custom", "name": "Custom package", "price": 0,
             "courseId": course.slug if course else "", "courseName": adm.course,
-            "durationMin": max(15, min(180, int(duration_min or 30))),
-            "slots": slots, "custom": True,
+            "durationMin": dur, "slots": snap_slots, "custom": True,
         }
         adm.package = None
         adm.package_mode = "custom"
         adm.package_snapshot = snap
-        adm.custom_slots = slots
+        adm.custom_slots = snap_slots
         adm.save()
         req = ClassRequest.objects.create(
             student=adm.user, admission=adm, course=adm.course, package=None,
             duration_min=snap["durationMin"], package_mode="custom",
-            package_snapshot=snap, timetable=slots, status="open",
+            package_snapshot=snap, timetable=snap_slots, status="open",
             note="Custom package requested at signup.")
-        for s in slots:
-            label = s.get("label") or "Custom slot"
-            if s.get("weekday") is not None and s.get("startTime"):
-                days = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]
-                label = "%s %s %s" % (days[s["weekday"]], s["startTime"], label)
-            # create placeholder availability slots using next-week timestamps are unknown; store as ClassSlot with future ts? Better keep in timetable and let admin handle.
+        for rank, ts in enumerate(ts_slots, 1):
+            ClassSlot.objects.create(request=req, start_ts=ts, duration_min=dur, rank=rank)
         notify_package_selection(adm, None, "custom")
+        if ts_slots:
+            from .views import active_teachers_for_course
+            notify_admins("availability", "New custom availability request: %s (%s) • %s • %d min • %d slots. Voucher after assignment." % (adm.user.name, adm.code, adm.course, dur, len(ts_slots)))
+            for teacher in active_teachers_for_course(adm.course):
+                notify(teacher, "availability", "New student availability: %s (%s) • %s • %d min. Open Availability and mark slots you can teach." % (adm.user.name, adm.code, adm.course, dur))
         return {"admission": adm, "request": req, "invoice": None}, None
 
     pkg = resolve_package(package_id, course or adm.course)
@@ -451,8 +466,17 @@ class FamilySignupView(APIView):
         args = self._pkg_args(request.data)
         if not args["custom"] and not args["package_id"]:
             return Response({"error": "package_required"}, status=400)
-        if args["custom"] and len(normalize_custom_slots(args["custom_slots"], args["duration_min"] or 30)) < 3:
-            return Response({"error": "custom_slots_required"}, status=400)
+        if args["custom"]:
+            norm = normalize_custom_slots(args["custom_slots"], args["duration_min"] or 30)
+            ts_n = 0
+            now_ms=int(timezone.now().timestamp()*1000)
+            for item in (args["custom_slots"] or []):
+                v = item.get("startTs") if isinstance(item, dict) else item
+                try: v=int(v)
+                except Exception: continue
+                if v >= now_ms + 1800000: ts_n += 1
+            if len(norm) < 3 and ts_n < 3:
+                return Response({"error": "custom_slots_required"}, status=400)
         if not args["custom"] and not resolve_package(args["package_id"], course):
             return Response({"error": "bad_package"}, status=400)
         user = User.objects.create_user(
