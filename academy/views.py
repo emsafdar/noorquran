@@ -1430,7 +1430,7 @@ class LessonViewSet(viewsets.ModelViewSet):
     serializer_class = LessonSerializer
 
     def get_permissions(self):
-        if self.action in ("update", "partial_update", "destroy"):
+        if self.action in ("create", "update", "partial_update", "destroy"):
             return [IsTeacherOrAdmin()]
         return [IsAuthenticated()]
 
@@ -1444,8 +1444,21 @@ class LessonViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied("Only the assigned teacher or an admin can change a class.")
             if not lesson_editable(lesson):
                 raise serializers.ValidationError("lesson_open")
+        if self.action == "retrieve":
+            me = self.request.user
+            staff = me.role == "admin" or me.is_staff
+            if not staff:
+                adm_codes = set(Admission.objects.filter(
+                    Q(user=me) | Q(parent=me) | Q(email=me.email)
+                ).values_list("code", flat=True))
+                mine = (me.role == "teacher" and (lesson.teacher_id == me.id or lesson.teacher_name == me.name)) \
+                    or lesson.student_uid == me.id \
+                    or (lesson.student_code and lesson.student_code in adm_codes) \
+                    or any((s.get("studentUid") == ("u-%d" % me.id) or s.get("studentId") in adm_codes)
+                           for s in (lesson.roster or []))
+                if not mine:
+                    raise PermissionDenied("forbidden")
         return lesson
-
     def get_queryset(self):
         qs = super().get_queryset()
         if self.action != "list":
@@ -1483,9 +1496,8 @@ class LessonViewSet(viewsets.ModelViewSet):
             elif any((s.get("studentUid") == ("u-%d" % u.id) or s.get("studentId") in adm_codes)
                      for s in (lesson.roster or [])):
                 out.append(lesson)
-            elif not lesson.student_uid and lesson.status == "scheduled" and not lesson.roster:
-                out.append(lesson)  # open group class
-            if len(out) >= 200:
+            elif u.role != "student" and not lesson.student_uid and lesson.status == "scheduled" and not lesson.roster:
+                out.append(lesson)  # open group class for staff/parents            if len(out) >= 200:
                 break
         return out
 
@@ -1575,7 +1587,9 @@ class LessonViewSet(viewsets.ModelViewSet):
     def request_lesson(self, request):
         d = request.data
         me = request.user
-        if me.role not in ("parent", "teacher", "admin", "student"):
+        if me.role == "student":
+            return Response({"error": "forbidden"}, status=403)
+        if me.role not in ("parent", "teacher", "admin"):
             return Response({"error": "forbidden"}, status=403)
         student_code = str(d.get("studentId") or "")[:40]
         if student_code and not owns_reg(me, student_code) and me.role != "admin":
@@ -1659,10 +1673,13 @@ class LessonViewSet(viewsets.ModelViewSet):
     def cancel(self, request, pk=None):
         lesson = self.get_object()
         me = request.user
-        can = (me.role == "admin" or
-               (me.role == "teacher" and (lesson.teacher_id == me.id or lesson.teacher_name == me.name)) or
-               lesson.student_uid == me.id)
-        if not can:
+        staff = me.role == "admin" or me.is_staff
+        is_own_teacher = me.role == "teacher" and (lesson.teacher_id == me.id or lesson.teacher_name == me.name)
+        is_own_student = lesson.student_uid == me.id
+        if not (staff or is_own_teacher or is_own_student):
+            return Response({"error": "forbidden"}, status=403)
+        # Students/parents cancel via availability requests; lesson cancel is staff/teacher only.
+        if not (staff or is_own_teacher):
             return Response({"error": "forbidden"}, status=403)
         lesson.status = "cancelled"
         lesson.save()
@@ -1671,7 +1688,7 @@ class LessonViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def join_group(self, request, pk=None):
         me = request.user
-        if me.role not in ("admin", "parent", "student"):
+        if me.role not in ("admin", "parent"):
             return Response({"error": "forbidden"}, status=403)
         lesson = self.get_object()
         student_code = str(request.data.get("studentId") or "")[:40]
@@ -1769,11 +1786,11 @@ class LessonViewSet(viewsets.ModelViewSet):
         is_lesson_teacher = teacher and (
             matched.teacher_id == me.id or matched.teacher_name == me.name)
 
-        if role != "observer":
-            if role == "teacher":
-                if not (staff or is_lesson_teacher):
-                    return Response({"error": "forbidden"}, status=403)
-            elif not (staff or is_lesson_teacher or in_lesson):
+        if role == "teacher":
+            if not (staff or is_lesson_teacher):
+                return Response({"error": "forbidden"}, status=403)
+        elif role != "observer":
+            if not (staff or is_lesson_teacher or in_lesson):
                 return Response({"error": "forbidden"}, status=403)
         if matched.status in ("scheduled", "requested") and now >= matched.starts_at - timedelta(minutes=30):
             matched.status = "live"
@@ -2006,11 +2023,23 @@ class CertViewSet(viewsets.ModelViewSet):
     serializer_class = CertSerializer
 
     def get_permissions(self):
+        if self.action == "mine":
+            return [IsAuthenticated()]
         if self.action in ("list", "retrieve"):
             return [IsAdmin()]
         if self.action == "verify":
             return [AllowAny()]
         return [IsTeacherOrAdmin()]
+
+    @action(detail=False, methods=["get"])
+    def mine(self, request):
+        codes = set(Admission.objects.filter(
+            Q(user=request.user) | Q(parent=request.user) | Q(email=request.user.email)
+        ).values_list("code", flat=True))
+        qs = Cert.objects.filter(
+            Q(user=request.user) | Q(student_code__in=codes)
+        ).order_by("-created_at").distinct()
+        return Response({"ok": True, "certs": CertSerializer(qs[:100], many=True).data})
 
     @action(detail=False, methods=["post"])
     def issue(self, request):

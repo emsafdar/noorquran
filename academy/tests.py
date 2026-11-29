@@ -239,6 +239,15 @@ class StudentOnboardingTests(TestCase):
         self.assertEqual(res.json()["lesson"]["teacher"], "Teacher One")
         self.assertEqual(res.json()["lesson"]["status"], "scheduled")
 
+    def test_student_cannot_directly_request_legacy_lesson(self):
+        student_client = APIClient()
+        student_client.force_authenticate(self.student)
+        res = student_client.post("/api/lessons/request_lesson/", {
+            "studentId": self.adm.code, "course": "Noorani Qaida",
+            "startTs": self.start, "durMin": 30,
+        }, format="json")
+        self.assertEqual(res.status_code, 403)
+
     def test_request_uses_student_assigned_teacher_first(self):
         other = make_user("other@example.com", "teacher", "Other Teacher")
         other_prof = TeacherProfile.objects.create(user=other, active=True)
@@ -432,6 +441,26 @@ class ClassRequestFlowTests(TestCase):
         self.assertEqual(lesson.duration_min, 45)
 
 
+class CertMineTests(TestCase):
+    def setUp(self):
+        self.parent = make_user("p@example.com", "parent", "Parent")
+        self.student = make_user("s@example.com", "student", "Student", parent=self.parent)
+        self.other = make_user("o@example.com", "parent", "Other")
+        self.adm = Admission.objects.create(user=self.student, parent=self.parent, code="NQ-CERT01")
+        Cert.objects.create(user=self.student, student_code=self.adm.code, student_name="Student",
+                            course="Noorani Qaida", teacher="Teacher", note="Done")
+
+    def test_student_and_parent_can_list_own_certs(self):
+        c = APIClient(); c.force_authenticate(self.student)
+        res = c.get("/api/certs/mine/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.json()["certs"]), 1)
+        c2 = APIClient(); c2.force_authenticate(self.parent)
+        self.assertEqual(len(c2.get("/api/certs/mine/").json()["certs"]), 1)
+        c3 = APIClient(); c3.force_authenticate(self.other)
+        self.assertEqual(len(c3.get("/api/certs/mine/").json()["certs"]), 0)
+
+
 class LessonPermissionTests(TestCase):
     def setUp(self):
         self.admin = make_user("admin@example.com", "admin", "Admin", is_staff=True)
@@ -482,6 +511,28 @@ class LessonPermissionTests(TestCase):
         self.assertEqual(res.status_code, 400)
         res = self.client.delete("/api/lessons/%d/" % lesson.pk)
         self.assertEqual(res.status_code, 400)
+
+    def test_student_cannot_create_join_or_cancel_lessons(self):
+        student = make_user("student@example.com", "student", "Child", parent=self.parent)
+        self.adm.user = student
+        self.adm.save(update_fields=["user"])
+        self.client.force_authenticate(student)
+        create = self.client.post("/api/lessons/", {
+            "course": "Noorani Qaida", "student_code": self.adm.code,
+            "starts_at": timezone.now() + timedelta(days=1), "duration_min": 30,
+        }, format="json")
+        self.assertEqual(create.status_code, 403)
+        group = self.make_lesson()
+        group.lesson_type = "group"
+        group.seats = 5
+        group.status = "scheduled"
+        group.save()
+        self.assertEqual(self.client.post("/api/lessons/%d/join_group/" % group.pk,
+                                          {"studentId": self.adm.code}, format="json").status_code, 403)
+        own = self.make_lesson()
+        own.student_uid = student.id
+        own.save(update_fields=["student_uid"])
+        self.assertEqual(self.client.post("/api/lessons/%d/cancel/" % own.pk).status_code, 403)
 
 
 class AdmissionPrivacyTests(TestCase):
