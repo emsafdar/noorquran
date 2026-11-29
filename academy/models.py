@@ -424,7 +424,9 @@ class ClassRequest(models.Model):
 
 class ClassSlot(models.Model):
     request = models.ForeignKey(ClassRequest, on_delete=models.CASCADE, related_name="slots")
-    start_ts = models.BigIntegerField()
+    start_ts = models.BigIntegerField(default=0)
+    weekday = models.SmallIntegerField(null=True, blank=True)  # 0=Mon..6=Sun for recurring slots
+    start_time = models.CharField(max_length=16, blank=True, default="")  # HH:MM
     duration_min = models.PositiveIntegerField(default=30)
     rank = models.PositiveSmallIntegerField(default=1)
     created_at = models.DateTimeField(auto_now_add=True)

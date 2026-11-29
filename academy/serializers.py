@@ -490,14 +490,24 @@ class ClassRequestSerializer(serializers.ModelSerializer):
         teacher = bool(user and getattr(user, "role", None) == "teacher")
         slots = []
         teacher_interest_map = {}
+        weekday_names = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]
         for slot in obj.slots.all():
             interests = list(slot.interests.select_related("teacher"))
+            wd = slot.weekday if slot.weekday is not None and 0 <= int(slot.weekday) <= 6 else None
+            day_label = weekday_names[wd] if wd is not None else ""
+            time_label = slot.start_time or ""
+            recurring = bool(wd is not None and time_label)
+            label = (day_label + (" " + time_label if time_label else "")).strip() or ("timeslot%d" % slot.rank)
             row = {
                 "id": "S-%d" % slot.id,
                 "startTs": slot.start_ts,
+                "weekday": wd,
+                "weekdayLabel": day_label,
+                "startTime": time_label,
                 "durationMin": slot.duration_min,
                 "rank": slot.rank,
-                "label": slot.rank,
+                "label": label,
+                "recurring": recurring,
                 "teacherAvailable": bool(interests),
                 "forAssignedTeacher": bool(obj.assigned_teacher_id and any(i.teacher_id == obj.assigned_teacher_id for i in interests)),
             }
@@ -516,7 +526,7 @@ class ClassRequestSerializer(serializers.ModelSerializer):
                 sid = "S-%d" % slot.id
                 if sid not in tm["slotIds"]:
                     tm["slotIds"].append(sid)
-                    tm["slotLabels"].append("timeslot%d" % slot.rank)
+                    tm["slotLabels"].append(label)
             slots.append(row)
         selected = "S-%d" % obj.selected_slot_id if obj.selected_slot_id else ""
         snap = obj.package_snapshot if isinstance(obj.package_snapshot, dict) else {}

@@ -273,28 +273,55 @@ def package_snapshot(pkg):
     }
 
 
+WEEKDAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
 def normalize_custom_slots(raw, default_duration=30):
     if not isinstance(raw, list):
         return []
     out = []
-    for i, item in enumerate(raw[:7]):
+    seen = set()
+    for item in raw[:7]:
         if not isinstance(item, dict):
             continue
-        label = str(item.get("label") or item.get("slot") or "").strip()[:120]
         start_time = str(item.get("startTime") or item.get("time") or "").strip()[:16]
         weekday = item.get("weekday")
         try:
-            weekday = int(weekday) if weekday is not None and str(weekday) != "" else None
+            weekday = int(weekday)
         except (TypeError, ValueError):
             weekday = None
-        if weekday is not None and not (0 <= weekday <= 6):
-            weekday = None
-        dur = clamp_minutes(item.get("durationMin") or item.get("durMin") or default_duration, default_duration)
-        if not (label or start_time or weekday is not None):
+        if weekday is None or not (0 <= weekday <= 6):
             continue
-        out.append({"id": "CS-%d" % (i + 1), "label": label, "weekday": weekday,
-                    "startTime": start_time, "durationMin": dur})
+        # normalize HH:MM
+        try:
+            hh, mm = [int(x) for x in start_time.split(":", 1)]
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                continue
+            start_time = "%02d:%02d" % (hh, mm)
+        except Exception:
+            continue
+        dur = clamp_minutes(item.get("durationMin") or item.get("durMin") or default_duration, default_duration)
+        key = (weekday, start_time, dur)
+        if key in seen:
+            continue
+        seen.add(key)
+        label = str(item.get("label") or "").strip()[:120] or ("%s %s" % (WEEKDAY_NAMES[weekday], start_time))
+        out.append({"id": "CS-%d" % (len(out) + 1), "label": label, "weekday": weekday,
+                    "weekdayLabel": WEEKDAY_NAMES[weekday], "startTime": start_time, "durationMin": dur})
     return out
+
+
+def next_weekday_ts(weekday, start_time, duration_min=30):
+    try:
+        hh, mm = [int(x) for x in str(start_time or "00:00").split(":", 1)]
+    except Exception:
+        hh, mm = 0, 0
+    n = timezone.now()
+    days_ahead = (int(weekday) - n.weekday()) % 7
+    dt = (n + timedelta(days=days_ahead)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if dt <= n + timedelta(minutes=5):
+        dt += timedelta(days=7)
+    return int(dt.timestamp() * 1000)
 
 
 def fixed_package_slots(pkg):
@@ -1360,76 +1387,48 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         if not isinstance(raw_slots, list):
             raw_slots = [raw_slots]
 
-        # Custom package request: student sends 3 concrete preferred slots.
+        # Custom package request: student selects days of week + time (recurring weekly), no date.
         # Teachers mark interest per slot; admin assigns interested teacher; voucher generated after assignment.
         if custom:
-            custom_labels = normalize_custom_slots(raw_slots, dur)
-            now = ms_now()
-            slots, seen = [], set()
-            for item in raw_slots[:4]:
-                value = item.get("startTs") if isinstance(item, dict) else item
-                try:
-                    value = int(value)
-                except (TypeError, ValueError):
-                    continue
-                if value < now + 1800000 or value > now + 400 * 86400000:
-                    return Response({"error": "bad_time"}, status=400)
-                if value in seen:
-                    continue
-                seen.add(value)
-                slots.append(value)
-            if len(slots) < 3:
-                if custom_labels and len(custom_labels) >= 3 and not slots:
-                    # Legacy label-only custom request: keep it, but admin must set concrete slot at assignment.
-                    snap = {"id":"custom","name":"Custom package","price":0,"courseId":"","courseName":course,"durationMin":dur,"slots":custom_labels,"custom":True}
-                    adm.package = None
-                    adm.package_mode = "custom"
-                    adm.package_snapshot = snap
-                    adm.custom_slots = custom_labels
-                    adm.course = course
-                    adm.save(update_fields=["package","package_mode","package_snapshot","custom_slots","course"])
-                    cr = ClassRequest.objects.create(
-                        student=adm.user, admission=adm, course=course, package=None,
-                        duration_min=dur, preference=pref, preferred_teacher=named,
-                        note=str(d.get("note") or "")[:300], package_mode="custom",
-                        package_snapshot=snap, timetable=custom_labels, status="open")
-                    notify_admins("package_request", "Custom package request: %s (%s, %s) needs teacher arrangement." % (adm.user.name, adm.code, course))
-                    notify_family(cr, "package_request", "Custom package submitted. Admin will arrange teacher availability; fee voucher will be generated after assignment.")
-                    return Response({"ok": True, "request": ClassRequestSerializer(cr, context={"request": request}).data}, status=201)
+            custom_slots = normalize_custom_slots(raw_slots, dur)
+            if len(custom_slots) < 1:
                 return Response({"error": "custom_slots_required"}, status=400)
-            for value in slots:
-                start = from_ms(value)
-                end = start + timedelta(minutes=dur)
-                clash = Lesson.objects.filter(
-                    Q(student_code=code) | Q(student_uid=adm.user_id),
-                    starts_at__lt=end, starts_at__gt=start - timedelta(minutes=30),
-                    status__in=("scheduled", "live", "requested")).exists()
-                if clash:
-                    return Response({"error": "slot_conflict"}, status=400)
-            snap_slots = custom_labels if len(custom_labels) == len(slots) else []
-            snap = {"id":"custom","name":"Custom package","price":0,"courseId":"","courseName":course,"durationMin":dur,"slots":snap_slots,"custom":True}
+            snap = {
+                "id": "custom",
+                "name": "Custom package",
+                "price": 50,
+                "currency": "USD",
+                "courseId": "",
+                "courseName": course,
+                "durationMin": dur,
+                "slots": custom_slots,
+                "custom": True,
+                "recurring": True,
+            }
             adm.package = None
             adm.package_mode = "custom"
             adm.package_snapshot = snap
-            adm.custom_slots = snap_slots
+            adm.custom_slots = custom_slots
             adm.course = course
-            adm.save(update_fields=["package","package_mode","package_snapshot","custom_slots","course"])
-            earliest = min(from_ms(v) for v in slots)
-            expires = min(earliest, timezone.now() + timedelta(days=3))
+            adm.save(update_fields=["package", "package_mode", "package_snapshot", "custom_slots", "course"])
             cr = ClassRequest.objects.create(
                 student=adm.user, admission=adm, course=course, package=None,
                 duration_min=dur, preference=pref, preferred_teacher=named,
                 note=str(d.get("note") or "")[:300], package_mode="custom",
-                package_snapshot=snap, timetable=snap_slots, status="open", expires_at=expires)
-            for rank, value in enumerate(slots, 1):
-                ClassSlot.objects.create(request=cr, start_ts=value, duration_min=dur, rank=rank)
-            notify_admins("availability", "New custom availability request: %s (%s) • %s • %d min • %d timeslot(s). Voucher after assignment." % (adm.user.name, adm.code, course, dur, len(slots)))
+                package_snapshot=snap, timetable=custom_slots, status="open",
+                expires_at=timezone.now() + timedelta(days=14))
+            for rank, s in enumerate(custom_slots, 1):
+                ts = next_weekday_ts(s["weekday"], s["startTime"], s.get("durationMin") or dur)
+                ClassSlot.objects.create(request=cr, start_ts=ts, weekday=s["weekday"], start_time=s["startTime"],
+                                         duration_min=s.get("durationMin") or dur, rank=rank)
+            notify_admins("availability", "New custom availability request: %s (%s) • %s • %d min • %d day/time slot(s). $50 custom package. Voucher after assignment." % (adm.user.name, adm.code, course, dur, len(custom_slots)))
             reached = 0
             for teacher in active_teachers_for_course(course):
-                notify(teacher, "availability", "Student availability request: %s (%s) • %s • %d min • %d timeslot(s). Open Availability and select timeslot(s) you can teach." % (adm.user.name, adm.code, course, dur, len(slots)))
+                notify(teacher, "availability", "Student availability request: %s (%s) • %s • %d min • %d day/time slot(s). Open Availability and select slots you can teach." % (adm.user.name, adm.code, course, dur, len(custom_slots)))
                 reached += 1
             if not reached:
                 notify_admins("availability", "No published teacher for %s — assign one before confirming." % course)
+            notify_family(cr, "package_request", "Custom schedule submitted ($50). Teachers will mark availability; admin will assign and fee voucher will be generated.")
             return Response({"ok": True, "request": ClassRequestSerializer(cr, context={"request": request}).data}, status=201)
 
         # Fixed package: use configured timetable slots when present.
@@ -1462,7 +1461,7 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                     if dt<=n: dt+=timedelta(days=7)
                     ts=int(dt.timestamp()*1000)
                 except Exception: pass
-                cslot = ClassSlot.objects.create(request=cr, start_ts=ts, duration_min=slt.duration_min or pkg.duration_min or dur, rank=i)
+                cslot = ClassSlot.objects.create(request=cr, start_ts=ts, weekday=int(slt.weekday) if slt.weekday is not None else None, start_time=str(slt.start_time or ""), duration_min=slt.duration_min or pkg.duration_min or dur, rank=i+1)
                 if slt.teacher_id:
                     TeacherInterest.objects.get_or_create(slot=cslot, teacher=slt.teacher, defaults={"status":"accepted"})
                 if i==0:
@@ -1671,11 +1670,13 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             adm = cr.admission
             inv = None
             if cr.package_mode == "custom":
-                existing = Invoice.objects.filter(student=adm.user, student_code=adm.code, status__in=("unpaid","pending_cash","paid")).order_by("-created_at").first()
+                existing = Invoice.objects.filter(student=adm.user, student_code=adm.code, status__in=("unpaid","pending_cash","paid"), title__icontains="Custom").order_by("-created_at").first()
                 if not existing or existing.status == "paid":
                     snap = cr.package_snapshot if isinstance(cr.package_snapshot, dict) else {}
+                    if int(snap.get("price") or 0) != 50:
+                        snap = dict(snap); snap["price"] = 50
                     from .models import Package as Pkg
-                    temp = Pkg(name=snap.get("name") or "Custom package", price=int(snap.get("price") or 0), days=snap.get("days") or "", classLen=snap.get("classLen") or "", duration_min=clamp_minutes(snap.get("durationMin") or cr.duration_min, 30), reports=snap.get("reports") or "Custom schedule", support=snap.get("support") or "")
+                    temp = Pkg(name=snap.get("name") or "Custom package", price=50, days=snap.get("days") or "Custom schedule", classLen=snap.get("classLen") or "", duration_min=clamp_minutes(snap.get("durationMin") or cr.duration_min, 30), reports=snap.get("reports") or "Custom schedule", support=snap.get("support") or "")
                     inv = create_package_invoice(adm, temp, by_name=request.user.name, note_extra="Custom package voucher generated after student approved teacher.")
                     notify_family(cr, "fee_voucher", "Fee voucher %s ($%s) generated for %s. Admin will schedule the class." % (inv.ref, inv.amount, adm.user.name))
             elif cr.package_mode == "fixed" and cr.package_id:
@@ -1747,6 +1748,19 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 slot = ClassSlot.objects.create(request=cr, start_ts=start_ms, duration_min=dur0, rank=(cr.slots.count() + 1))
                 cr.selected_slot = slot
                 cr.save(update_fields=["selected_slot"])
+            if not slot:
+                wd = request.data.get("weekday")
+                st = str(request.data.get("startTime") or request.data.get("time") or "").strip()
+                try:
+                    wd = int(wd) if wd is not None and str(wd) != "" else None
+                except Exception:
+                    wd = None
+                if wd is not None and st:
+                    dur0 = clamp_minutes(request.data.get("durMin") or cr.duration_min, 30)
+                    ts = next_weekday_ts(wd, st, dur0)
+                    slot = ClassSlot.objects.create(request=cr, start_ts=ts, weekday=wd, start_time=st, duration_min=dur0, rank=(cr.slots.count() + 1))
+                    cr.selected_slot = slot
+                    cr.save(update_fields=["selected_slot"])
 
         # New availability flow: if admin picked a teacher, route by that teacher's interested slots.
         if teacher and not slot:
@@ -1817,13 +1831,25 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 if not inv:
                     inv = create_package_invoice(adm, cr.package, by_name=request.user.name)
                     notify_family(cr, "fee_voucher", "Fee voucher %s ($%s) generated for %s. Pay fee to start class." % (inv.ref, inv.amount, adm.user.name))
-            # Custom package: generate voucher after teacher assignment/availability.
+            # Custom package: generate voucher after teacher assignment/availability. Fixed $50.
             if cr.package_mode == "custom":
-                existing = Invoice.objects.filter(student=adm.user, student_code=adm.code, status__in=("unpaid","pending_cash","paid")).order_by("-created_at").first()
+                existing = Invoice.objects.filter(student=adm.user, student_code=adm.code, status__in=("unpaid","pending_cash","paid"), title__icontains="Custom").order_by("-created_at").first()
                 if not existing or existing.status == "paid":
                     snap = cr.package_snapshot if isinstance(cr.package_snapshot, dict) else {}
+                    if int(snap.get("price") or 0) != 50:
+                        snap = dict(snap); snap["price"] = 50
+                        cr.package_snapshot = snap
+                        cr.save(update_fields=["package_snapshot"])
                     from .models import Package as Pkg
-                    temp = Pkg(name=snap.get("name") or "Custom package", price=int(snap.get("price") or 0), days=snap.get("days") or "", class_len=snap.get("classLen") or "", duration_min=clamp_minutes(snap.get("durationMin") or dur, 30), reports=snap.get("reports") or "Custom schedule", support=snap.get("support") or "")
+                    slot_labels = []
+                    for s in cr.slots.all()[:7]:
+                        wd = s.weekday
+                        day = WEEKDAY_NAMES[wd] if wd is not None and 0 <= int(wd) <= 6 else ""
+                        st = s.start_time or ""
+                        lbl = (day + " " + st).strip()
+                        if lbl: slot_labels.append(lbl)
+                    days = ", ".join(slot_labels) or (snap.get("days") or "Custom schedule")
+                    temp = Pkg(name=snap.get("name") or "Custom package", price=50, days=days, classLen=snap.get("classLen") or ("%d min / class" % dur), duration_min=clamp_minutes(snap.get("durationMin") or dur, 30), reports=snap.get("reports") or "Custom schedule", support=snap.get("support") or "")
                     inv = create_package_invoice(adm, temp, by_name=request.user.name, note_extra="Custom package voucher generated after teacher assignment.")
                     notify_family(cr, "fee_voucher", "Fee voucher %s ($%s) generated for %s after teacher assignment. Please pay to start class." % (inv.ref, inv.amount, adm.user.name))
                     notify(teacher, "fee_wait", "New student %s (%s) assigned to you. Fee voucher %s ($%s) is waiting for payment." % (adm.user.name, adm.code, inv.ref, inv.amount))
