@@ -1423,10 +1423,10 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 package_snapshot=snap, timetable=snap_slots, status="open", expires_at=expires)
             for rank, value in enumerate(slots, 1):
                 ClassSlot.objects.create(request=cr, start_ts=value, duration_min=dur, rank=rank)
-            notify_admins("availability", "New custom availability request: %s (%s) • %s • %d min • %d slots. Voucher after assignment." % (adm.user.name, adm.code, course, dur, len(slots)))
+            notify_admins("availability", "New custom availability request: %s (%s) • %s • %d min • %d timeslot(s). Voucher after assignment." % (adm.user.name, adm.code, course, dur, len(slots)))
             reached = 0
             for teacher in active_teachers_for_course(course):
-                notify(teacher, "availability", "New student availability: %s (%s) • %s • %d min. Open Availability and mark slots you can teach." % (adm.user.name, adm.code, course, dur))
+                notify(teacher, "availability", "Student availability request: %s (%s) • %s • %d min • %d timeslot(s). Open Availability and select timeslot(s) you can teach." % (adm.user.name, adm.code, course, dur, len(slots)))
                 reached += 1
             if not reached:
                 notify_admins("availability", "No published teacher for %s — assign one before confirming." % course)
@@ -1536,11 +1536,12 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             "New availability request: %s (%s) • %s • %d min • %d slots."
             % (adm.user.name, adm.code, course, dur, len(slots)))
         reached = 0
+        slot_count = len(slots)
         for teacher in active_teachers_for_course(course):
             notify(teacher, "availability",
-                   "New student availability: %s (%s) • %s • %d min. "
-                   "Open Availability and mark the slots you can teach."
-                   % (adm.user.name, adm.code, course, dur))
+                   "Student availability request: %s (%s) • %s • %d min • %d timeslot(s). "
+                   "Open Availability and select timeslot(s) you can teach."
+                   % (adm.user.name, adm.code, course, dur, slot_count))
             reached += 1
         if not reached:
             notify_admins("availability",
@@ -1585,10 +1586,11 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 "in your portal (Availability); we assign the teacher privately.")
             cr.student_notified = True
             cr.save(update_fields=["student_notified"])
+        selected_labels = ", ".join(["timeslot%d" % s.rank for s in slots])
         notify_admins(
             "availability",
-            "%s is available for %d slot(s) of %s (%s)."
-            % (me.name, len(slots), cr.admission.user.name, cr.admission.code))
+            "%s selected %s for %s (%s). Admin can assign from Availability."
+            % (me.name, selected_labels, cr.admission.user.name, cr.admission.code))
         return Response({
             "ok": True,
             "request": ClassRequestSerializer(cr, context={"request": request}).data,
