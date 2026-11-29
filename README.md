@@ -94,9 +94,8 @@ CSRF protects session/admin forms, and token-authenticated API calls do not need
 it. Add extra exact origins with `CSRF_TRUSTED_ORIGINS` if you add a domain.
 
 4. **Deploy.** `build.py` applies migrations to the hosted database during the
-   build. A Postgres advisory lock serialises overlapping builds, so two
-   deployments cannot run migrations at the same time. Static admin files are
-   collected by Vercel automatically.
+   build. Static admin files are collected by Vercel automatically. Avoid
+   triggering two deployments at once (migrations are not serialised).
 
 ### 2.4 Finish setup
 
