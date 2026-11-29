@@ -1,0 +1,666 @@
+"""JSON shapes mirror the previous server's records (u-/L-/NQ- ids etc.)
+so the existing frontend works unchanged through the API adapter."""
+from rest_framework import serializers
+
+from .models import (
+    AccountRequest,
+    Admission,
+    Assignment,
+    Attempt,
+    Booking,
+    Cert,
+    Complaint,
+    Course,
+    Faq,
+    Invoice,
+    Lesson,
+    Material,
+    Message,
+    NewsItem,
+    Notification,
+    Package,
+    Page,
+    Payroll,
+    Quiz,
+    Review,
+    SiteSettings,
+    Slot,
+    Step,
+    TeacherProfile,
+    User,
+)
+
+
+def ms(dt):
+    if not dt:
+        return 0
+    try:
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return 0
+
+
+def uid_of_id(pk):
+    return ("u-%d" % pk) if pk else ""
+
+
+class UserSerializer(serializers.ModelSerializer):
+    password = serializers.CharField(write_only=True, required=False, allow_blank=True)
+    studentId = serializers.SerializerMethodField()
+    parentUid = serializers.SerializerMethodField()
+    active = serializers.SerializerMethodField()
+    ts = serializers.SerializerMethodField()
+    createdAt = serializers.SerializerMethodField()
+
+    class Meta:
+        model = User
+        fields = ["id", "name", "email", "phone", "role", "parent", "studentId",
+                  "parentUid", "active", "ts", "createdAt", "password"]
+        read_only_fields = ["id", "createdAt", "ts"]
+        extra_kwargs = {"parent": {"write_only": True}}
+
+    def get_studentId(self, obj):
+        adm = obj.admissions.order_by("created_at").first()
+        return adm.code if adm else ""
+
+    def get_parentUid(self, obj):
+        return uid_of_id(obj.parent_id)
+
+    def get_active(self, obj):
+        return bool(obj.is_active)
+
+    def get_ts(self, obj):
+        return ms(obj.created_at)
+
+    def get_createdAt(self, obj):
+        return ms(obj.created_at)
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        data["id"] = "u-%d" % obj.id
+        return data
+
+    def create(self, validated_data):
+        pw = validated_data.pop("password", None) or ""
+        user = User(**validated_data)
+        user.set_password(pw)
+        user.save()
+        return user
+
+    def update(self, instance, validated_data):
+        pw = validated_data.pop("password", None)
+        for k, v in validated_data.items():
+            setattr(instance, k, v)
+        if pw:
+            instance.set_password(pw)
+        instance.save()
+        return instance
+
+
+class TeacherProfileSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = TeacherProfile
+        fields = ["id", "user", "name", "spec", "exp", "edu", "lang", "tag",
+                  "gender", "subjects", "courses", "active"]
+
+    def to_representation(self, obj):
+        courses = [c.slug for c in obj.courses.all()]
+        return {
+            "id": "t-%d" % obj.id,
+            "name": obj.display_name(),
+            "spec": obj.spec or "",
+            "exp": obj.exp or "",
+            "edu": obj.edu or "",
+            "lang": obj.lang or "",
+            "tag": obj.tag or "",
+            "gender": obj.gender or "",
+            "subjects": obj.subjects or "",
+            "courses": courses,
+            "active": bool(obj.active),
+            "ownerUid": uid_of_id(obj.user_id),
+        }
+
+
+class CourseSerializer(serializers.ModelSerializer):
+    slug = serializers.SlugField(required=False, allow_blank=True)
+
+    class Meta:
+        model = Course
+        fields = ["slug", "name", "desc", "level", "dur", "fee", "active"]
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        data["id"] = obj.slug
+        return data
+
+
+class PackageSerializer(serializers.ModelSerializer):
+    slug = serializers.SlugField(required=False, allow_blank=True)
+
+    class Meta:
+        model = Package
+        fields = ["slug", "name", "price", "days", "class_len", "subjects",
+                  "reports", "support", "popular", "active"]
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        data["id"] = obj.slug
+        data["classLen"] = data.pop("class_len")
+        return data
+
+
+class ReviewSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Review
+        fields = ["id", "name", "text", "stars", "active", "created_at"]
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        data["id"] = "r-%d" % obj.id
+        return data
+
+
+class SettingsSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SiteSettings
+        exclude = ["id"]
+
+
+def nested_settings(s):
+    """Old getContent/saveSettings shape: nested contact/fees/trial/hero/site/kpis."""
+    badges = s.hero_badges
+    if not isinstance(badges, list):
+        badges = []
+    return {
+        "contact": {
+            "whatsapp": s.whatsapp or "",
+            "display": s.display_phone or "",
+            "facebook": s.facebook or "",
+            "youtube": s.youtube or "",
+            "instagram": s.instagram or "",
+        },
+        "fees": {
+            "admissionFee": s.admission_fee or 0,
+            "admissionWaived": bool(s.admission_waived),
+            "familyDiscountPct": s.family_discount_pct or 0,
+            "familyDiscountMinKids": s.family_discount_min_kids or 3,
+        },
+        "trial": {
+            "days": s.trial_days or 3,
+            "confirmHours": s.trial_confirm_hours or 24,
+        },
+        "hero": {
+            "title": s.hero_title or "",
+            "highlight": s.hero_highlight or "",
+            "sub": s.hero_sub or "",
+            "badges": badges,
+        },
+        "site": {
+            "brand": s.brand or "",
+            "tagline": s.tagline or "",
+            "newsLabel": s.news_label or "",
+            "footerNote": s.footer_note or "",
+        },
+        "kpis": {
+            "students": s.kpi_students or "",
+            "teachers": s.kpi_teachers or "",
+            "rating": s.kpi_rating or "",
+            "countries": s.kpi_countries or "15+",
+        },
+    }
+
+
+def apply_nested_settings(s, o):
+    """Apply an old-shape nested settings payload onto the flat model."""
+    c = o.get("contact") or {}
+    if isinstance(c, dict):
+        if isinstance(c.get("whatsapp"), str) and c["whatsapp"].strip():
+            s.whatsapp = c["whatsapp"].strip()[:30]
+        if isinstance(c.get("display"), str):
+            s.display_phone = c["display"].strip()[:30]
+        for f in ("facebook", "youtube", "instagram"):
+            if isinstance(c.get(f), str):
+                setattr(s, f, c[f].strip()[:200])
+    f = o.get("fees") or {}
+    if isinstance(f, dict):
+        if f.get("admissionFee") is not None:
+            try:
+                s.admission_fee = max(0, min(1000, int(f["admissionFee"] or 0)))
+            except (TypeError, ValueError):
+                pass
+        if f.get("admissionWaived") is not None:
+            s.admission_waived = f["admissionWaived"] is True
+        if f.get("familyDiscountPct") is not None:
+            try:
+                s.family_discount_pct = max(0, min(90, int(f["familyDiscountPct"] or 0)))
+            except (TypeError, ValueError):
+                pass
+        if f.get("familyDiscountMinKids") is not None:
+            try:
+                s.family_discount_min_kids = max(2, min(20, int(f["familyDiscountMinKids"] or 3)))
+            except (TypeError, ValueError):
+                pass
+    t = o.get("trial") or {}
+    if isinstance(t, dict):
+        if t.get("days") is not None:
+            try:
+                s.trial_days = max(1, min(30, int(t["days"] or 3)))
+            except (TypeError, ValueError):
+                pass
+        if t.get("confirmHours") is not None:
+            try:
+                s.trial_confirm_hours = max(1, min(168, int(t["confirmHours"] or 24)))
+            except (TypeError, ValueError):
+                pass
+    hh = o.get("hero") or {}
+    if isinstance(hh, dict):
+        if isinstance(hh.get("title"), str):
+            s.hero_title = hh["title"][:120]
+        if isinstance(hh.get("highlight"), str):
+            s.hero_highlight = hh["highlight"][:120]
+        if isinstance(hh.get("sub"), str):
+            s.hero_sub = hh["sub"][:400]
+        if isinstance(hh.get("badges"), list):
+            bg = [str(b)[:60].strip() for b in hh["badges"][:6]]
+            bg = [b for b in bg if b]
+            if bg:
+                s.hero_badges = bg
+    st = o.get("site") or {}
+    if isinstance(st, dict):
+        if isinstance(st.get("brand"), str) and st["brand"].strip():
+            s.brand = st["brand"].strip()[:60]
+        if isinstance(st.get("tagline"), str):
+            s.tagline = st["tagline"][:120]
+        if isinstance(st.get("newsLabel"), str):
+            s.news_label = st["newsLabel"][:40]
+        if isinstance(st.get("footerNote"), str):
+            s.footer_note = st["footerNote"][:120]
+    k = o.get("kpis") or {}
+    if isinstance(k, dict):
+        for key, attr in (("students", "kpi_students"), ("teachers", "kpi_teachers"),
+                          ("rating", "kpi_rating"), ("countries", "kpi_countries")):
+            if isinstance(k.get(key), str):
+                setattr(s, attr, k[key].strip()[:20])
+    return s
+
+
+class FaqSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Faq
+        fields = ["id", "q", "a", "active"]
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        data["id"] = "f-%d" % obj.id
+        return data
+
+
+class SlotSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Slot
+        fields = ["id", "label", "active"]
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        data["id"] = "s-%d" % obj.id
+        return data
+
+
+class StepSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Step
+        fields = ["id", "text", "active"]
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        data["id"] = "h-%d" % obj.id
+        return data
+
+
+class NewsSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = NewsItem
+        fields = ["id", "title", "detail", "active"]
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        data["id"] = "n-%d" % obj.id
+        return data
+
+
+class PageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Page
+        fields = ["slug", "title", "body", "custom"]
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        data["id"] = obj.slug
+        return data
+
+
+class AdmissionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Admission
+        fields = ["code", "phone", "email", "course", "teacher", "slot", "age",
+                  "gender", "paid", "sabaq", "sabqi", "manzil", "attendance", "notes"]
+
+    def to_representation(self, obj):
+        return {
+            "id": obj.code,
+            "studentId": obj.code,
+            "studentName": obj.user.name,
+            "parentName": obj.parent_name or (obj.parent.name if obj.parent else ""),
+            "phone": obj.phone or obj.user.phone,
+            "email": obj.email or obj.user.email,
+            "age": obj.age,
+            "gender": obj.gender,
+            "course": obj.course,
+            "teacher": obj.teacher,
+            "slot": obj.slot,
+            "paid": obj.paid,
+            "ts": ms(obj.created_at),
+            "uid": uid_of_id(obj.user_id),
+            "parentUid": uid_of_id(obj.parent_id),
+        }
+
+
+class BookingSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Booking
+        fields = ["ref", "name", "phone", "course", "slot", "status"]
+
+    def to_representation(self, obj):
+        return {
+            "id": obj.ref,
+            "name": obj.name,
+            "phone": obj.phone,
+            "course": obj.course or "",
+            "slot": obj.slot or "",
+            "status": obj.status,
+            "ts": ms(obj.created_at),
+            "decidedAt": ms(obj.decided_at),
+            "lessonId": ("L-%d" % obj.lesson_id) if obj.lesson_id else "",
+            "lessonStart": ms(obj.lesson_start),
+            "lessonTeacher": obj.lesson_teacher or "",
+        }
+
+
+class AccountRequestSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AccountRequest
+        fields = ["id", "name", "email", "phone", "role", "course", "status", "created_at"]
+
+    def to_representation(self, obj):
+        return {
+            "id": "RQ-%d" % obj.id,
+            "name": obj.name,
+            "phone": obj.phone or "",
+            "email": obj.email or "",
+            "course": obj.course or "",
+            "note": obj.note or "",
+            "role": obj.role or "",
+            "status": obj.status,
+            "ts": ms(obj.created_at),
+            "decidedAt": ms(obj.decided_at),
+            "loginEmail": obj.login_email or "",
+            "studentId": obj.student_code or "",
+        }
+
+
+def norm_roster(roster):
+    """Roster entries with old string ids: {studentId, studentUid: 'u-N', name}."""
+    out = []
+    for s in (roster or []):
+        if not isinstance(s, dict):
+            continue
+        uid = s.get("studentUid")
+        try:
+            uid = "u-%d" % int(uid) if str(uid).strip().lstrip("-").isdigit() and int(uid) else ""
+        except (TypeError, ValueError):
+            uid = uid if isinstance(uid, str) and uid.startswith("u-") else ""
+        out.append({
+            "studentId": s.get("studentId") or "",
+            "studentUid": uid,
+            "name": s.get("name") or "",
+        })
+    return out
+
+
+class LessonSerializer(serializers.ModelSerializer):
+    startTs = serializers.SerializerMethodField()
+    durMin = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Lesson
+        fields = ["id", "lesson_type", "title", "course", "teacher_name", "room",
+                  "seats", "startTs", "durMin", "status", "roster", "attended",
+                  "note", "auto", "t_in", "s_in"]
+
+    def get_startTs(self, obj):
+        return ms(obj.starts_at)
+
+    def get_durMin(self, obj):
+        return obj.duration_min
+
+    def to_representation(self, obj):
+        return {
+            "id": "L-%d" % obj.id,
+            "type": obj.lesson_type,
+            "teacher": obj.teacher_name or "",
+            "teacherUid": uid_of_id(obj.teacher_id),
+            "studentId": obj.student_code or "",
+            "studentUid": uid_of_id(obj.student_uid),
+            "students": norm_roster(obj.roster),
+            "course": obj.course or "",
+            "title": obj.title or "",
+            "seats": obj.seats,
+            "startTs": ms(obj.starts_at),
+            "durMin": obj.duration_min,
+            "room": obj.room,
+            "status": obj.status,
+            "tIn": obj.t_in or 0,
+            "sIn": obj.s_in or 0,
+            "attended": obj.attended or {},
+            "note": obj.note or "",
+            "auto": bool(obj.auto),
+            "trialBooking": obj.trial_booking or "",
+            "live": bool(self.context.get("live_ids") and obj.id in self.context["live_ids"]),
+        }
+
+
+class QuizSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Quiz
+        fields = ["id", "title", "course", "questions", "active", "by"]
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        data["id"] = "Q-%d" % obj.id
+        return data
+
+
+class QuizPublicSerializer(serializers.ModelSerializer):
+    """Students get questions WITHOUT answers."""
+
+    class Meta:
+        model = Quiz
+        fields = ["id", "title", "course", "questions", "active", "by"]
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        data["id"] = "Q-%d" % obj.id
+        data["questions"] = [
+            {k: v for k, v in q.items() if k != "answer"}
+            for q in (data.get("questions") or [])
+        ]
+        return data
+
+
+class AttemptSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Attempt
+        fields = ["id", "quiz", "student_code", "score", "total", "created_at"]
+
+    def to_representation(self, obj):
+        return {
+            "id": "A-%d" % obj.id,
+            "quizId": "Q-%d" % obj.quiz_id,
+            "studentId": obj.student_code or "",
+            "by": "u-%d" % obj.user_id,
+            "score": obj.score,
+            "total": obj.total,
+            "ts": ms(obj.created_at),
+        }
+
+
+class AssignmentSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Assignment
+        fields = ["id", "student_code", "title", "desc", "due_ts", "status",
+                  "work", "grade", "feedback", "by"]
+
+    def to_representation(self, obj):
+        return {
+            "id": "H-%d" % obj.id,
+            "studentId": obj.student_code or "",
+            "title": obj.title,
+            "desc": obj.desc or "",
+            "dueTs": obj.due_ts or 0,
+            "status": obj.status,
+            "work": obj.work or "",
+            "grade": obj.grade or "",
+            "feedback": obj.feedback or "",
+            "by": obj.by or "",
+            "updatedAt": ms(obj.created_at),
+        }
+
+
+class CertSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Cert
+        fields = ["id", "code", "student_code", "student_name", "course",
+                  "teacher", "note", "created_at"]
+
+    def to_representation(self, obj):
+        return {
+            "id": "C-%d" % obj.id,
+            "code": obj.code,
+            "studentId": obj.student_code or "",
+            "studentName": obj.student_name or "",
+            "course": obj.course or "",
+            "teacher": obj.teacher or "",
+            "note": obj.note or "",
+            "ts": ms(obj.created_at),
+        }
+
+
+class InvoiceSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Invoice
+        fields = ["ref", "student_code", "title", "amount", "due_ts", "status",
+                  "note", "method", "discount_pct", "family_kids", "admission", "by"]
+
+    def to_representation(self, obj):
+        return {
+            "id": obj.ref,
+            "studentId": obj.student_code or "",
+            "studentUid": uid_of_id(obj.student_uid),
+            "title": obj.title,
+            "amount": obj.amount,
+            "dueTs": obj.due_ts or 0,
+            "note": obj.note or "",
+            "status": obj.status,
+            "by": obj.by or "",
+            "createdAt": ms(obj.created_at),
+            "paidAt": ms(obj.paid_at),
+            "method": obj.method or "",
+            "discountPct": obj.discount_pct or 0,
+            "familyKids": obj.family_kids or 0,
+        }
+
+
+class MessageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Message
+        fields = ["id", "text", "read", "created_at"]
+
+    def to_representation(self, obj):
+        return {
+            "id": "M-%d" % obj.id,
+            "from": "u-%d" % obj.sender_id,
+            "fromName": obj.sender.name,
+            "to": "u-%d" % obj.recipient_id,
+            "toName": obj.recipient.name,
+            "text": obj.text,
+            "ts": ms(obj.created_at),
+            "read": bool(obj.read),
+        }
+
+
+class MaterialSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Material
+        fields = ["id", "title", "kind", "course", "body", "url", "by"]
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        data["id"] = "MT-%d" % obj.id
+        return data
+
+
+class ComplaintSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Complaint
+        fields = ["id", "kind", "text", "status", "reply", "created_at"]
+
+    def to_representation(self, obj):
+        return {
+            "id": "CP-%d" % obj.id,
+            "kind": obj.kind,
+            "fromUid": "u-%d" % obj.from_user_id,
+            "fromName": obj.from_user.name,
+            "fromRole": obj.from_user.role,
+            "againstUid": uid_of_id(obj.against_id),
+            "againstName": obj.against.name if obj.against else "",
+            "text": obj.text,
+            "status": obj.status,
+            "reply": obj.reply or "",
+            "ts": ms(obj.created_at),
+        }
+
+
+class PayrollSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Payroll
+        fields = ["id", "period", "amount", "note", "status", "created_at"]
+
+    def to_representation(self, obj):
+        return {
+            "id": "PR-%d" % obj.id,
+            "teacherUid": "u-%d" % obj.teacher_id,
+            "teacherName": obj.teacher.name,
+            "amount": obj.amount,
+            "period": obj.period or "",
+            "note": obj.note or "",
+            "status": obj.status,
+            "by": obj.by or "",
+            "ts": ms(obj.created_at),
+            "paidAt": ms(obj.paid_at),
+        }
+
+
+class NotificationSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Notification
+        fields = ["id", "kind", "text", "read", "created_at"]
+
+    def to_representation(self, obj):
+        return {
+            "id": "n-%d" % obj.id,
+            "uid": "u-%d" % obj.user_id,
+            "kind": obj.kind,
+            "text": obj.text,
+            "read": bool(obj.read),
+            "ts": ms(obj.created_at),
+        }

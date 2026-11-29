@@ -1,0 +1,188 @@
+# NoorQuran Academy — Django Backend
+
+Complete Django REST + Channels backend for NoorQuran. It runs locally with
+**no Docker** (SQLite + in-memory channels) and deploys to **Vercel from GitHub**
+using hosted PostgreSQL and hosted Redis.
+
+- REST API: `/api/`
+- Admin: `/admin/`
+- WebSockets: `/ws/class/<room>/` and `/ws/notifs/`
+
+---
+
+## 1. Local development (no Docker, no services)
+
+Python 3.10+ (3.12 recommended).
+
+```bash
+cd noorquran-django-backend-local
+python -m venv .venv
+# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+python manage.py migrate
+python manage.py createsuperuser
+python manage.py runserver
+```
+
+Open **http://127.0.0.1:8000/api/content/** and **/admin/**. The database is
+`db.sqlite3` in this folder; channels use a local in-memory layer, so no Redis
+is needed. This is why the earlier Docker setup is gone: nothing to install.
+
+---
+
+## 2. Deploy to Vercel with GitHub
+
+Vercel supports Django natively: it detects `manage.py`, reads
+`ASGI_APPLICATION` from `config/settings.py`, loads `config/asgi.py`, runs
+`collectstatic`, and serves the app as a Fluid Vercel Function. WebSockets via
+Django Channels are supported too. `vercel.json` only enables Fluid compute,
+runs `build.py` (migrations), and sets a 300s function duration.
+
+### 2.1 Push this folder to GitHub
+
+```bash
+cd noorquran-django-backend-local
+git init
+git add .
+git commit -m "NoorQuran backend: local SQLite + Vercel ready"
+git remote add origin https://github.com/YOUR-ACCOUNT/YOUR-REPO.git
+git branch -M main
+git push -u origin main
+```
+
+`.gitignore` already excludes `db.sqlite3`, `.env*`, `__pycache__`,
+`staticfiles` and `.vercel`.
+
+### 2.2 Create the hosted services
+
+- **Database:** Vercel Postgres (Neon), Supabase, or any PostgreSQL host. Copy
+  its connection string into `DATABASE_URL`.
+- **Redis:** Vercel Marketplace Redis or Upstash. Copy its `rediss://...` URL
+  into `REDIS_URL`. This is required for classroom/chat broadcasts to reach all
+  Vercel Function instances (the in-memory layer only works for one process).
+
+No Docker, servers or containers are involved — these are managed services.
+
+### 2.3 Import into Vercel
+
+1. Vercel dashboard → **Add New… → Project** → import the GitHub repo.
+2. Framework preset: let it auto-detect Django. Root directory: `.`.
+3. Add these **Environment Variables** (at least for Production, ideally also
+   Preview):
+
+| Variable | Value |
+|----------|-------|
+| `DJANGO_SECRET_KEY` | Long random string (generate one) |
+| `DJANGO_DEBUG` | `0` |
+| `DJANGO_ALLOWED_HOSTS` | `your-project.vercel.app,your-custom-domain.com` |
+| `CORS_ALLOWED_ORIGINS` | Your Cloudflare frontend, e.g. `https://late-pine-4c0b.safdar-isl08.workers.dev` (already allowed by default) |
+| `DATABASE_URL` | PostgreSQL connection string from step 2.2 |
+| `REDIS_URL` | `rediss://...` connection string from step 2.2 |
+
+The frontend `https://late-pine-4c0b.safdar-isl08.workers.dev` is built into
+`settings.py`, so it works without setting `CORS_ALLOWED_ORIGINS`. If left empty
+on Vercel, `https://*.pages.dev` is allowed too for previews. Set the variable
+only if you add more frontend origins; the built-in one is always kept.
+
+4. **Deploy.** `build.py` applies migrations to the hosted database during the
+   build. Static admin files are collected by Vercel automatically.
+
+### 2.4 Finish setup
+
+Create the first admin on the hosted database:
+
+```bash
+vercel env pull          # writes .env.local (git-ignored)
+# Export those variables into your shell, then:
+python manage.py createsuperuser
+```
+
+Or sign up once through the app — the first account becomes admin.
+
+Set your frontend config to the Vercel URL:
+
+```js
+window.NQ_API_BASE = "https://your-project.vercel.app";
+window.NQ_WS_BASE  = "wss://your-project.vercel.app";
+```
+
+### 2.5 WebSocket notes on Vercel
+
+- WebSockets run on the same Function as the API; Fluid compute is enabled in
+  `vercel.json`.
+- A connection can stay open up to the function `maxDuration` (300s here). Add
+  reconnect logic in the frontend and re-fetch room state on reconnect.
+- `REDIS_URL` is what makes messages cross Function instances. Roster presence
+  is kept per instance, so treat it as best-effort.
+- On Pro/Enterprise you can raise `maxDuration` in `vercel.json` (up to 800s,
+  or 1800s in the beta).
+
+### 2.6 Local testing with Vercel env vars
+
+This project reads real environment variables (no automatic `.env` loading).
+After `vercel env pull`, export `.env.local` values in your shell, or use a
+small loader such as `python-dotenv`. Never commit `.env.local`.
+
+`vercel dev` also works (CLI ≥ 50.38.0) if you want to emulate the deployment.
+
+---
+
+## First setup (same as the old system)
+
+1. The **first user ever created is the admin** (`createsuperuser` or signup).
+2. In `/admin/`, fill in Site settings, Courses, Packages, FAQs, Slots, News,
+   Legal pages.
+3. Create teacher logins and assign courses.
+4. Register students/parents.
+
+---
+
+## API endpoints
+
+Base URL: `/api/`. Login returns a token — send it as
+`Authorization: Token <token>` on later requests.
+
+| Old RPC            | New endpoint                                  |
+|--------------------|-----------------------------------------------|
+| signup (first user = admin; afterwards `request_only`) | POST /api/auth/signup/ |
+| teacherSignup (instant teacher login) | POST /api/auth/teacher-signup/ |
+| familySignup (self → `{students:[{id,course}]}`) | POST /api/auth/family-signup/ |
+| addChild → `{student:{id,name,course}}` | POST /api/auth/add-child/ |
+| login (email OR Student ID + password) | POST /api/auth/login/ |
+| logout / me        | POST /api/auth/logout/, GET /api/auth/me/     |
+| changePassword / updateProfile | POST /api/auth/change-password/, /api/auth/update-profile/ |
+| requestReset / confirmReset | POST /api/auth/request-reset/ (returns `demoCode`; also printed to console — wire SMS/WhatsApp here), POST /api/auth/confirm-reset/ `{email,code,newPassword}` → `{token,user}` |
+| setupNeeded        | GET /api/auth/setup-needed/                   |
+| getContent (settings nested + all lists + kpis) | GET /api/content/ |
+| saveSettings (nested `{contact,fees,trial,hero,site,kpis}`) | PUT /api/settings/ (admin) |
+| listCourses/saveCourse/deleteCourse | GET /api/courses/, POST, PATCH/DELETE /api/courses/:slug/ (create: `id` accepted as slug) |
+| packages (full list incl. hidden) | /api/packages/ (same pattern) |
+| listReviews (full list)/saveReview/deleteReview | /api/reviews/ (same pattern, `r-` ids) |
+| **submitReview** (parents/students only) | POST /api/reviews/submit/ (throttled 5/hour, saved hidden) |
+| faqs/slots/steps/news (full lists)/pages | /api/faqs/, /api/slots/, /api/steps/, /api/news/ (`f-`/`s-`/`h-`/`n-` ids), PUT /api/pages/:slug/ |
+| myRegs/listRegs (`{regs,total}`) | GET /api/admissions/mine/ (`?phone=` logged-out), GET /api/admissions/?limit= |
+| saveReg/deleteReg/updateProgress/getProgress | POST /api/admissions/save/ (`{ok,id}`), DELETE /api/admissions/remove/?code=, POST /api/admissions/update_progress/, GET /api/admissions/progress_value/?studentId= |
+| bookTrial/listBookings/decideBooking | POST /api/bookings/ (public → `{ok,id}`), GET /api/bookings/ (`{ok,total,bookings}`), POST /api/bookings/:ref/decide/ |
+| fileRequest/listRequests/decideRequest | POST /api/requests/, GET /api/requests/, POST /api/requests/:id/decide/ |
+| scheduleLesson/requestLesson/confirmLesson/cancelLesson/listLessons | /api/lessons/... (`L-` ids), GET /api/lessons/?from=&to=, POST /api/lessons/mark_attendance/, GET /api/lessons/live_rooms/ |
+| saveQuiz/listQuizzes/submitQuiz/myAttempts | /api/quizzes/, POST /api/quizzes/:id/submit/, GET /api/attempts/?studentId= |
+| saveAssignment/listAssignments/submitAssignment/gradeAssignment | /api/assignments/ + POST .../:id/submit\|grade/ |
+| issueCertificate/verifyCertificate | POST /api/certs/issue/, GET /api/certs/verify/?code=NQ-... |
+| saveInvoice/listInvoices/payInvoice/deleteInvoice | /api/invoices/... (family discount auto-applies) |
+| sendMessage/listContacts/listThreads/listMessages/markMsgRead | /api/messages/... |
+| saveMaterial/listMaterials/deleteMaterial | /api/materials/ (`MT-` ids) |
+| fileComplaint/listComplaints/respondComplaint | /api/complaints/ (`CP-` ids) |
+| savePayroll/listPayrolls/payPayroll/deletePayroll | /api/payrolls/ (`PR-` ids) |
+| listNotifications/markNotifRead | GET /api/notifications/, POST /api/notifications/mark_read/ |
+| admin users | GET /api/users/, POST /api/users/:id/... , /api/users/export/, /api/users/import_users/ |
+| teacher profile + courses | GET+PUT /api/teachers/mine/, POST /api/users/:id/set_courses/ |
+| Live classroom WS | `ws(s)://HOST/ws/class/<room>/` — JSON `{t: signal\|chat\|sync\|join\|leave, ...}` |
+| Live notifications WS | `ws(s)://HOST/ws/notifs/?token=<token>` |
+
+---
+
+## Remaining production notes
+
+- Wire the reset-code sender (currently printed to console) to SMS/WhatsApp.
+- Replace demo invoice payment with a real provider before taking money.
+- Back up the hosted Postgres database regularly.

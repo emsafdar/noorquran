@@ -1,0 +1,1803 @@
+"""API endpoints mirroring the previous server's RPCs (same rules, same shapes)."""
+import secrets
+from datetime import timedelta
+
+from django.db.models import Q
+from django.utils import timezone
+from rest_framework import status, viewsets
+from rest_framework.decorators import action
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
+from rest_framework.views import APIView
+
+from .models import (
+    AccountRequest,
+    Admission,
+    Assignment,
+    Attempt,
+    Booking,
+    Cert,
+    Complaint,
+    Course,
+    Faq,
+    Invoice,
+    Lesson,
+    Material,
+    Message,
+    NewsItem,
+    Notification,
+    Package,
+    Page,
+    Payroll,
+    Quiz,
+    Review,
+    SiteSettings,
+    Slot,
+    Step,
+    TeacherProfile,
+    User,
+)
+from .permissions import IsAdmin, IsParentOrStudent, IsTeacherOrAdmin
+from .serializers import (
+    AccountRequestSerializer,
+    AdmissionSerializer,
+    AssignmentSerializer,
+    AttemptSerializer,
+    BookingSerializer,
+    CertSerializer,
+    ComplaintSerializer,
+    CourseSerializer,
+    FaqSerializer,
+    InvoiceSerializer,
+    LessonSerializer,
+    MaterialSerializer,
+    MessageSerializer,
+    NewsSerializer,
+    NotificationSerializer,
+    PackageSerializer,
+    PageSerializer,
+    PayrollSerializer,
+    QuizPublicSerializer,
+    QuizSerializer,
+    ReviewSerializer,
+    SettingsSerializer,
+    SlotSerializer,
+    StepSerializer,
+    TeacherProfileSerializer,
+    UserSerializer,
+)
+from .views_auth import notify, notify_admins
+
+
+# ---------------------------------------------------------------- helpers
+
+def num(old_id):
+    """'L-12' -> 12, 'u-5' -> 5. Slugs/codes pass through untouched."""
+    try:
+        s = str(old_id or "")
+        if "-" in s:
+            head, tail = s.rsplit("-", 1)
+            if head and tail.isdigit() and len(head) <= 4:
+                return int(tail)
+    except Exception:
+        pass
+    return old_id
+
+
+def ms_now():
+    return int(timezone.now().timestamp() * 1000)
+
+
+def ms_dt(dt):
+    if not dt:
+        return 0
+    try:
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return 0
+
+
+def from_ms(v):
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return None
+    if not v:
+        return None
+    return timezone.datetime.fromtimestamp(v / 1000, tz=timezone.utc)
+
+
+def uid_of(user):
+    return "u-%d" % user.id
+
+
+def reg_owner(code):
+    try:
+        return Admission.objects.select_related("user", "parent").get(code=code)
+    except Admission.DoesNotExist:
+        return None
+
+
+def owns_reg(user, code):
+    if not code:
+        return False
+    adm = reg_owner(code)
+    if not adm:
+        return False
+    if adm.user_id == user.id:
+        return True
+    if adm.parent_id == user.id:
+        return True
+    if user.email and (adm.email == user.email or adm.user.email == user.email):
+        return True
+    return False
+
+
+def my_admission(user):
+    return (Admission.objects.filter(Q(user=user) | Q(parent=user))
+            .order_by("-created_at").first())
+
+
+def reserve_teacher(course_name, start_ms, dur_min):
+    """Least-loaded active staffer teaching this course (None if nobody free)."""
+    start = from_ms(start_ms)
+    if not start:
+        return None
+    end = start + timedelta(minutes=dur_min or 30)
+    best, best_load = None, None
+    for prof in TeacherProfile.objects.filter(active=True).prefetch_related("courses"):
+        names = [c.name for c in prof.courses.all()] + [c.slug for c in prof.courses.all()]
+        if course_name and course_name not in names:
+            continue
+        load = Lesson.objects.filter(
+            teacher=prof.user, starts_at__lt=end,
+            starts_at__gt=start - timedelta(minutes=180),
+            status__in=("scheduled", "live", "requested")).count() if prof.user else 0
+        if best is None or load < best_load:
+            best, best_load = prof, load
+    return best
+
+
+class ReviewThrottle(UserRateThrottle):
+    scope = "review"
+
+
+# ---------------------------------------------------------------- public site content
+
+class ContentView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        from django.db.models import Avg
+        from .serializers import nested_settings
+        s = SiteSettings.load()
+        regs = Admission.objects.count()
+        staff = TeacherProfile.objects.filter(active=True).exclude(courses=None).count()
+        agg = Review.objects.filter(active=True).aggregate(a=Avg("stars"))
+        rating = round(agg["a"] or 0, 1)
+        k = nested_settings(s)
+        k["kpis"] = {
+            "students": s.kpi_students or str(regs),
+            "teachers": s.kpi_teachers or str(staff),
+            "rating": s.kpi_rating or (str(rating) if rating else "4.9"),
+            "countries": s.kpi_countries or "15+",
+        }
+        return Response({
+            "ok": True,
+            "settings": k,
+            "faqs": FaqSerializer(Faq.objects.all(), many=True).data,
+            "slots": SlotSerializer(Slot.objects.all(), many=True).data,
+            "steps": StepSerializer(Step.objects.all(), many=True).data,
+            "news": NewsSerializer(NewsItem.objects.all(), many=True).data,
+            "pages": PageSerializer(Page.objects.all(), many=True).data,
+            "kpis": k["kpis"],
+        })
+
+
+class SettingsView(APIView):
+    permission_classes = [IsAdmin]
+
+    def put(self, request):
+        from .serializers import nested_settings, apply_nested_settings
+        s = SiteSettings.load()
+        data = request.data if isinstance(request.data, dict) else {}
+        apply_nested_settings(s, data)
+        s.save()
+        return Response({"ok": True, "settings": nested_settings(s)})
+
+
+# ---------------------------------------------------------------- catalog (courses, packages, reviews, faqs...)
+
+class PublicReadMixin:
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return [AllowAny()]
+        return [IsAdmin()]
+
+
+class CourseViewSet(PublicReadMixin, viewsets.ModelViewSet):
+    queryset = Course.objects.all()
+    serializer_class = CourseSerializer
+    lookup_field = "slug"
+    lookup_url_kwarg = "pk"
+
+    def perform_create(self, serializer):
+        data = dict(serializer.validated_data)
+        slug = str(self.request.data.get("id") or data.get("slug") or "").strip()[:40]
+        serializer.save(slug=slug or None)
+
+    def perform_update(self, serializer):
+        slug = str(self.request.data.get("id") or "").strip()[:40]
+        if slug and slug != serializer.instance.slug:
+            serializer.save(slug=slug)
+        else:
+            serializer.save()
+
+
+class PackageViewSet(PublicReadMixin, viewsets.ModelViewSet):
+    queryset = Package.objects.all().order_by("id")
+    serializer_class = PackageSerializer
+
+    def perform_create(self, serializer):
+        slug = str(self.request.data.get("id") or "").strip()[:40]
+        serializer.save(slug=slug or None)
+
+
+class ReviewViewSet(PublicReadMixin, viewsets.ModelViewSet):
+    queryset = Review.objects.all().order_by("-created_at")
+    serializer_class = ReviewSerializer
+
+    @action(detail=False, methods=["post"],
+            permission_classes=[IsParentOrStudent], throttle_classes=[ReviewThrottle])
+    def submit(self, request):
+        """Parent/student review form (modal). Saved hidden until admin publishes."""
+        name = (request.data.get("name") or "")[:80].strip()
+        text = (request.data.get("text") or "")[:600].strip()
+        try:
+            stars = int(request.data.get("stars", 5))
+        except (TypeError, ValueError):
+            stars = 5
+        stars = stars if 1 <= stars <= 5 else 5
+        if len(name) < 2 or len(text) < 10:
+            return Response({"error": "missing_fields"}, status=400)
+        if Review.objects.count() >= 10000:
+            return Response({"error": "full"}, status=400)
+        r = Review.objects.create(name=name, text=text, stars=stars, active=False)
+        notify_admins("review",
+                      "New family review from %s — publish it from Admin → Reviews." % name)
+        return Response({"ok": True, "review": ReviewSerializer(r).data}, status=201)
+
+
+class SimpleViewSet(PublicReadMixin, viewsets.ModelViewSet):
+    pass
+
+
+class FaqViewSet(SimpleViewSet):
+    queryset = Faq.objects.all()
+    serializer_class = FaqSerializer
+
+
+class SlotViewSet(SimpleViewSet):
+    queryset = Slot.objects.all()
+    serializer_class = SlotSerializer
+
+
+class StepViewSet(SimpleViewSet):
+    queryset = Step.objects.all()
+    serializer_class = StepSerializer
+
+
+class NewsViewSet(SimpleViewSet):
+    queryset = NewsItem.objects.all()
+    serializer_class = NewsSerializer
+
+
+class PageViewSet(PublicReadMixin, viewsets.ModelViewSet):
+    queryset = Page.objects.all()
+    serializer_class = PageSerializer
+    lookup_field = "slug"
+    lookup_url_kwarg = "pk"
+
+    def perform_update(self, serializer):
+        data = dict(self.request.data)
+        data["custom"] = True
+        ser = self.get_serializer(self.get_object(), data=data, partial=True)
+        ser.is_valid(raise_exception=True)
+        ser.save()
+
+
+# ---------------------------------------------------------------- users & teachers
+
+class UserViewSet(viewsets.ModelViewSet):
+    queryset = User.objects.all().order_by("-created_at")
+    serializer_class = UserSerializer
+    permission_classes = [IsAdmin]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        role = self.request.query_params.get("role")
+        if role:
+            qs = qs.filter(role=role)
+        return qs
+
+    def list(self, request, *args, **kwargs):
+        users = list(self.get_queryset().order_by("-created_at")[:500])
+        return Response({"ok": True, "total": User.objects.count(),
+                         "users": UserSerializer(users, many=True).data})
+
+    @action(detail=False, methods=["post"])
+    def create_user(self, request):
+        """Admin registers any login directly (old adminCreateUser)."""
+        d = request.data
+        name = (d.get("name") or "").strip()[:80]
+        email = (d.get("email") or "").strip().lower()
+        phone = (d.get("phone") or "")[:30]
+        role = d.get("role") if d.get("role") in ("parent", "teacher", "student", "admin") else None
+        pw = d.get("password") or ""
+        if not name or not email:
+            return Response({"error": "missing_fields"}, status=400)
+        if not role:
+            return Response({"error": "bad_role"}, status=400)
+        if len(pw) < 6:
+            return Response({"error": "weak_password"}, status=400)
+        if User.objects.filter(email=email).exists():
+            return Response({"error": "email_taken"}, status=400)
+        u = User.objects.create_user(email=email, password=pw, name=name, phone=phone,
+                                     role=role, is_active=True,
+                                     is_staff=(role == "admin"))
+        if role == "teacher":
+            TeacherProfile.objects.filter(user__isnull=True, name=u.name).update(user=u)
+            TeacherProfile.objects.get_or_create(user=u)
+        notify(u, "approval", "Your Noor-E-Quran login is ready (%s). Login with %s."
+               % (role, email))
+        return Response({"ok": True, "user": {"id": "u-%d" % u.id, "name": u.name,
+                                              "email": u.email, "role": u.role}})
+
+    @action(detail=True, methods=["post"])
+    def set_role(self, request, pk=None):
+        u = self.get_object()
+        role = request.data.get("role")
+        if role not in ("parent", "teacher", "student", "admin"):
+            return Response({"error": "bad_role"}, status=400)
+        if u.id == request.user.id and role != "admin":
+            return Response({"error": "cant_demote_self"}, status=400)
+        u.role = role
+        u.is_staff = (role == "admin")
+        u.save()
+        if role == "teacher":
+            TeacherProfile.objects.filter(user__isnull=True, name=u.name).update(user=u)
+            TeacherProfile.objects.get_or_create(user=u)
+        return Response({"ok": True, "user": UserSerializer(u).data})
+
+    @action(detail=True, methods=["post"])
+    def set_active(self, request, pk=None):
+        u = self.get_object()
+        active = request.data.get("active", True)
+        active = False if active is False else True
+        if u.role == "admin" and not active:
+            admins = User.objects.filter(role="admin", is_active=True).count()
+            if admins <= 1:
+                return Response({"error": "last_admin"}, status=400)
+        u.is_active = active
+        u.save()
+        if u.role == "teacher":
+            TeacherProfile.objects.get_or_create(user=u)
+        return Response({"ok": True, "user": UserSerializer(u).data})
+
+    @action(detail=True, methods=["post"])
+    def approve_teacher(self, request, pk=None):
+        u = self.get_object()
+        u.is_active = True
+        if u.role != "teacher":
+            u.role = "teacher"
+        u.save()
+        TeacherProfile.objects.filter(user__isnull=True, name=u.name).update(user=u)
+        TeacherProfile.objects.get_or_create(user=u)
+        notify(u, "approval", "Your teacher account is approved. Welcome to Noor-E-Quran!")
+        return Response({"ok": True})
+
+    @action(detail=True, methods=["post"])
+    def reset_password(self, request, pk=None):
+        u = self.get_object()
+        pw = request.data.get("newPassword") or request.data.get("password") or secrets.token_hex(4)
+        if len(pw) < 6:
+            return Response({"error": "weak_password"}, status=400)
+        u.set_password(pw)
+        u.save()
+        return Response({"ok": True})
+
+    @action(detail=True, methods=["post"])
+    def set_courses(self, request, pk=None):
+        prof = TeacherProfile.objects.filter(user_id=pk).first()
+        if not prof:
+            try:
+                prof = TeacherProfile.objects.get(pk=num(request.data.get("profile_id", pk)))
+            except (TeacherProfile.DoesNotExist, TypeError, ValueError):
+                return Response({"error": "not_found"}, status=404)
+        want = request.data.get("courses", [])
+        valid = []
+        for cid in want[:20]:
+            c = Course.objects.filter(slug=str(cid)).first()
+            if c is None:
+                try:
+                    c = Course.objects.filter(pk=int(str(cid))).first()
+                except (TypeError, ValueError):
+                    c = None
+            if c and c.active:
+                valid.append(c)
+        prof.courses.set(valid)
+        prof.active = bool(valid)
+        prof.save()
+        return Response({"id": "t-%d" % prof.id, "name": prof.display_name(),
+                         "courses": [c.slug for c in valid]})
+
+    @action(detail=False, methods=["get"])
+    def export(self, request):
+        out, truncated = [], False
+        users = list(User.objects.all().order_by("created_at"))
+        by_name = {u.id: u.name for u in users}
+        for u in users:
+            if len(out) >= 2000:
+                truncated = True
+                break
+            prof = getattr(u, "profile", None)
+            try:
+                has_prof = prof is not None and prof.id is not None
+            except TeacherProfile.DoesNotExist:
+                has_prof, prof = False, None
+            entry = {"name": u.name, "email": u.email, "phone": u.phone or "",
+                     "role": u.role, "active": bool(u.is_active),
+                     "parentUid": uid_of(u.parent) if u.parent_id else "",
+                     "parentName": by_name.get(u.parent_id, "") if u.parent_id else "",
+                     "profile": None}
+            if has_prof:
+                entry["profile"] = {
+                    "spec": prof.spec or "", "exp": prof.exp or "",
+                    "edu": prof.edu or "", "lang": prof.lang or "",
+                    "tag": prof.tag or "", "gender": prof.gender or "",
+                    "subjects": prof.subjects or "",
+                    "courses": [c.slug for c in prof.courses.all()][:50],
+                }
+            out.append(entry)
+        return Response({"ok": True, "total": len(users), "truncated": truncated,
+                         "users": out})
+
+    @action(detail=False, methods=["post"])
+    def import_users(self, request):
+        pw = request.data.get("password") or ""
+        if len(pw) < 6:
+            return Response({"error": "weak_password"}, status=400)
+        made, skipped, errs = 0, 0, []
+        for entry in (request.data.get("users") or [])[:100]:
+            name = str(entry.get("name") or "").strip()[:80]
+            email = str(entry.get("email") or "").strip().lower()
+            no_mail = not email
+            phone = str(entry.get("phone") or "")[:30]
+            role = entry.get("role")
+            if role not in ("parent", "teacher", "student", "admin"):
+                role = "parent"
+            if not name or (not no_mail and "@" not in email):
+                errs.append({"email": str(entry.get("email") or "")[:80], "error": "bad_record"})
+                continue
+            if no_mail and role != "student":
+                errs.append({"email": "", "error": "bad_record"})
+                continue
+            if not no_mail and User.objects.filter(email=email).exists():
+                skipped += 1
+                continue
+            if User.objects.count() >= 5000:
+                errs.append({"email": email, "error": "full"})
+                continue
+            email = email or ("%s+%s@import.local"
+                              % (name.split()[0].lower(), secrets.token_hex(3)))
+            u = User.objects.create_user(
+                email=email, password=pw, name=name, phone=phone, role=role,
+                is_active=(entry.get("active") is not False),
+                is_staff=(role == "admin"))
+            if role == "student" and (
+                    str(entry.get("parentUid") or "") or str(entry.get("parentName") or "")):
+                pkey, pname = str(entry.get("parentUid") or ""), str(entry.get("parentName") or "")
+                parent = None
+                if pkey.startswith("u-"):
+                    try:
+                        parent = User.objects.filter(pk=num(pkey)).first()
+                    except (TypeError, ValueError):
+                        parent = None
+                if parent is None and pname:
+                    parent = User.objects.filter(role="parent", name=pname).first()
+                if parent:
+                    u.parent = parent
+                    u.save()
+            if role == "teacher":
+                prof, _ = TeacherProfile.objects.get_or_create(user=u)
+                pr = entry.get("profile") or {}
+                if isinstance(pr, dict):
+                    for f in ("spec", "exp", "edu", "lang", "tag", "gender", "subjects"):
+                        if pr.get(f):
+                            setattr(prof, f, str(pr[f])[:200])
+                    courses = pr.get("courses") or []
+                    if isinstance(courses, list):
+                        slugs = [str(c)[:60] for c in courses[:50]]
+                        prof.courses.set(Course.objects.filter(slug__in=slugs))
+                    prof.save()
+                notify(u, "approval", "Your Noor-E-Quran login is restored (%s). Login with %s."
+                       % (role, email if "@import.local" not in email else "your Student ID"))
+            else:
+                notify(u, "approval", "Your Noor-E-Quran login is restored (%s)." % role)
+            made += 1
+        return Response({"ok": True, "created": made, "skipped": skipped,
+                         "errors": errs[:20]})
+
+
+class TeacherProfileViewSet(viewsets.ModelViewSet):
+    queryset = TeacherProfile.objects.all()
+    serializer_class = TeacherProfileSerializer
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return [AllowAny()]
+        return [IsAdmin()]
+
+    def create(self, request, *args, **kwargs):
+        d = request.data
+        prof = TeacherProfile.objects.create(
+            name=str(d.get("name") or "")[:80], spec=str(d.get("spec") or "")[:120],
+            exp=str(d.get("exp") or "")[:40], edu=str(d.get("edu") or "")[:120],
+            lang=str(d.get("lang") or "")[:80], tag=str(d.get("tag") or "")[:80],
+            gender=str(d.get("gender") or "")[:16], subjects=str(d.get("subjects") or "")[:200],
+            active=bool(d.get("active", True)))
+        return Response(TeacherProfileSerializer(prof).data, status=201)
+
+    def update(self, request, *args, **kwargs):
+        prof = self.get_object()
+        d = request.data
+        for f in ("spec", "exp", "edu", "lang", "tag", "gender", "subjects"):
+            if f in d:
+                setattr(prof, f, str(d[f])[:200])
+        if "name" in d and not prof.user:
+            prof.name = str(d["name"])[:80]
+        if "active" in d:
+            prof.active = bool(d["active"])
+        prof.save()
+        return Response(TeacherProfileSerializer(prof).data)
+
+    @action(detail=False, methods=["get", "put"])
+    def mine(self, request):
+        prof = TeacherProfile.objects.filter(user=request.user).first()
+        if not prof:
+            same = TeacherProfile.objects.filter(user__isnull=True, name=request.user.name).first()
+            if same:
+                same.user = request.user
+                same.save()
+                prof = same
+        if request.method == "PUT":
+            if not prof:
+                prof = TeacherProfile.objects.create(user=request.user, name=request.user.name)
+                notify_admins("teacher", "New teacher profile: %s — assign courses to publish on Home." % request.user.name)
+            d = request.data
+            for f in ("spec", "exp", "edu", "lang", "tag", "gender", "subjects"):
+                if f in d:
+                    setattr(prof, f, str(d[f])[:200])
+            prof.user.name = request.user.name
+            prof.user.save()
+            prof.active = True
+            prof.save()
+        if not prof:
+            return Response({"ok": True, "teacher": None})
+        return Response({"ok": True, "teacher": TeacherProfileSerializer(prof).data})
+
+
+# ---------------------------------------------------------------- admissions & progress
+
+class AdmissionViewSet(viewsets.ModelViewSet):
+    queryset = Admission.objects.all().order_by("-created_at")
+    serializer_class = AdmissionSerializer
+    http_method_names = ["get", "post", "put", "patch", "delete", "head", "options"]
+
+    def get_permissions(self):
+        if self.action in ("mine", "progress_value"):
+            return [AllowAny()]
+        if self.action in ("list", "retrieve"):
+            return [IsTeacherOrAdmin()]
+        return [IsAdmin()]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if self.action == "list":
+            u = self.request.user
+            if not (u.role == "admin" or u.is_staff):
+                if u.role == "teacher":
+                    names = {u.name}
+                    try:
+                        names.add(u.profile.display_name())
+                    except TeacherProfile.DoesNotExist:
+                        pass
+                    qs = qs.filter(Q(user=u) | Q(teacher__in=names))
+                elif u.role == "parent":
+                    qs = qs.filter(Q(user=u) | Q(parent=u))
+                else:
+                    qs = qs.filter(user=u)
+            limit = self.request.query_params.get("limit")
+            if limit:
+                try:
+                    qs = qs[:max(1, min(80, int(limit)))]
+                except ValueError:
+                    pass
+        code = self.request.query_params.get("code")
+        if code:
+            qs = qs.filter(code=code)
+        return qs
+
+    def list(self, request, *args, **kwargs):
+        qs = self.get_queryset()
+        total = Admission.objects.count()
+        return Response({"ok": True, "regs": AdmissionSerializer(qs, many=True).data, "total": total})
+
+    @action(detail=False, methods=["get"])
+    def mine(self, request):
+        token_user = request.user if request.user.is_authenticated else None
+        out = []
+        if token_user:
+            qs = Admission.objects.filter(
+                Q(user=token_user) | Q(parent=token_user) |
+                Q(email=token_user.email)).order_by("-created_at")[:20]
+            out = AdmissionSerializer(qs, many=True).data
+            return Response({"ok": True, "regs": out})
+        phone = (request.query_params.get("phone") or "")[:30]
+        if not phone:
+            return Response({"error": "missing_phone"}, status=400)
+        qs = Admission.objects.filter(phone=phone).order_by("-created_at")[:20]
+        return Response({"ok": True, "regs": AdmissionSerializer(qs, many=True).data})
+
+    @action(detail=False, methods=["post"], permission_classes=[IsAdmin])
+    def save(self, request):
+        d = request.data
+        name = str(d.get("studentName") or "")[:80]
+        course = str(d.get("course") or "")[:60]
+        if not name or not course:
+            return Response({"error": "missing_fields"}, status=400)
+        code = str(d.get("id") or "")
+        adm = Admission.objects.filter(code=code).select_related("user").first() if code else None
+        if code and not adm:
+            return Response({"error": "not_found"}, status=404)
+        if adm:
+            u = adm.user
+            u.name = name
+            if d.get("email"):
+                u.email = str(d["email"])[:80]
+            u.save()
+            for f in ("parent_name", "phone", "email", "age", "gender", "course", "teacher", "slot"):
+                key = {"parent_name": "parentName"}.get(f, f)
+                if key in d:
+                    setattr(adm, f, str(d[key])[:200])
+            adm.save()
+            return Response({"ok": True, "id": adm.code})
+        email = str(d.get("email") or "")[:80].lower() or None
+        user = None
+        if email:
+            user = User.objects.filter(email=email).first()
+        if not user:
+            email = email or ("%s+%s@child.local" % ("admin", secrets.token_hex(3)))
+            user = User.objects.create_user(email=email, password=secrets.token_hex(4),
+                                             name=name, phone=str(d.get("phone") or "")[:30],
+                                             role="student")
+        adm = Admission.objects.create(
+            user=user, parent_name=str(d.get("parentName") or "")[:80],
+            phone=str(d.get("phone") or "")[:30], email=email,
+            age=str(d.get("age") or "")[:10], gender=str(d.get("gender") or "")[:16],
+            course=course, teacher=str(d.get("teacher") or "")[:80],
+            slot=str(d.get("slot") or "")[:60], paid=True)
+        notify_admins("admission", "New student added: %s (%s)" % (name, course))
+        return Response({"ok": True, "id": adm.code})
+
+    @action(detail=False, methods=["delete"], permission_classes=[IsAdmin])
+    def remove(self, request):
+        code = (request.query_params.get("code") or request.data.get("id") or "")[:40]
+        adm = reg_owner(code) if code else None
+        if not adm:
+            return Response({"error": "not_found"}, status=404)
+        adm.delete()
+        return Response({"ok": True})
+
+    @action(detail=False, methods=["get"])
+    def progress_value(self, request):
+        code = request.query_params.get("code") or request.query_params.get("studentId") or ""
+        adm = reg_owner(code)
+        if not adm:
+            return Response({"ok": True, "progress": None})
+        return Response({"ok": True, "progress": {
+            "sabaq": adm.sabaq, "sabqi": adm.sabqi, "manzil": adm.manzil,
+            "attendance": adm.attendance, "note": adm.notes}})
+
+    @action(detail=False, methods=["post"], permission_classes=[IsTeacherOrAdmin])
+    def update_progress(self, request):
+        code = str(request.data.get("studentId") or "")[:40]
+        adm = reg_owner(code)
+        if not adm:
+            return Response({"error": "missing_student"}, status=400)
+        for f in ("sabaq", "sabqi", "manzil"):
+            if f in request.data:
+                setattr(adm, f, str(request.data[f])[:200])
+        if "attendance" in request.data:
+            try:
+                adm.attendance = max(0, min(1000, int(request.data["attendance"])))
+            except (TypeError, ValueError):
+                pass
+        if "note" in request.data:
+            adm.notes = str(request.data["note"])[:500]
+        adm.save()
+        if adm.user_id:
+            notify(adm.user, "progress",
+                   "Progress updated for %s: Sabaq %s" % (adm.user.name, adm.sabaq or "—"))
+        return Response({"ok": True})
+
+
+# ---------------------------------------------------------------- bookings & account requests
+
+class BookingViewSet(viewsets.ModelViewSet):
+    queryset = Booking.objects.all().order_by("-created_at")
+    serializer_class = BookingSerializer
+    lookup_field = "ref"
+    lookup_url_kwarg = "pk"
+
+    def get_permissions(self):
+        if self.action == "create":
+            return [AllowAny()]
+        return [IsAdmin()]
+
+    def list(self, request, *args, **kwargs):
+        qs = self.filter_queryset(self.get_queryset())
+        return Response({"ok": True, "total": qs.count(),
+                         "bookings": BookingSerializer(qs[:80], many=True).data})
+
+    def perform_create(self, serializer):
+        b = serializer.save()
+        notify_admins("trial", "New trial class request from %s %s." % (b.name, b.phone))
+
+    def create(self, request, *args, **kwargs):
+        d = request.data if isinstance(request.data, dict) else {}
+        name = str(d.get("name") or "")[:80]
+        phone = str(d.get("phone") or "")[:30]
+        if not name or not phone:
+            return Response({"error": "missing_fields"}, status=400)
+        if Booking.objects.count() >= 20000:
+            return Response({"error": "full"}, status=400)
+        b = Booking.objects.create(
+            name=name, phone=phone,
+            course=str(d.get("course") or "")[:60],
+            slot=str(d.get("slot") or "")[:60])
+        notify_admins("trial", "New trial class request from %s%s %s."
+                      % (name, (" (" + b.course + ")") if b.course else "", phone))
+        return Response({"ok": True, "id": b.ref}, status=201)
+
+    @action(detail=True, methods=["post"])
+    def decide(self, request, pk=None):
+        b = self.get_object()
+        if not request.data.get("approve", True):
+            b.status = "rejected"
+            b.decided_at = timezone.now()
+            b.save()
+            return Response({"ok": True, "booking": BookingSerializer(b).data})
+        try:
+            start_ms = int(request.data.get("startTs") or 0)
+        except (TypeError, ValueError):
+            start_ms = 0
+        now = ms_now()
+        if not start_ms or start_ms < now - 3600000 or start_ms > now + 400 * 86400000:
+            return Response({"error": "bad_time"}, status=400)
+        try:
+            dur = max(15, min(180, int(request.data.get("durMin") or 30)))
+        except (TypeError, ValueError):
+            dur = 30
+        override = str(request.data.get("teacher") or "").strip()[:80]
+        teacher, teacher_name = None, override
+        if not override:
+            prof = reserve_teacher(b.course or "Noorani Qaida", start_ms, dur)
+            if prof and prof.user:
+                teacher, teacher_name = prof.user, prof.user.name
+        else:
+            teacher = User.objects.filter(name__iexact=override, role="teacher").first()
+        lesson = Lesson.objects.create(
+            lesson_type="individual", course=b.course or "Noorani Qaida",
+            teacher=teacher, teacher_name=teacher_name,
+            room="class-L%s" % Booking.objects.count(),
+            starts_at=from_ms(start_ms), duration_min=dur,
+            status="scheduled" if teacher_name else "requested",
+            auto=bool(not override and teacher_name),
+            note=("Trial: %s %s (%s)" % (b.name, b.phone, b.ref))[:200],
+            trial_booking=b.ref)
+        b.status = "approved"
+        b.decided_at = timezone.now()
+        b.lesson = lesson
+        b.lesson_start = lesson.starts_at
+        b.lesson_teacher = teacher_name
+        b.save()
+        if teacher:
+            notify(teacher, "lesson", "Trial class arranged: %s for %s at %s."
+                   % (lesson.course, b.name, lesson.starts_at))
+        else:
+            notify_admins("lesson", "Trial approved for %s but no teacher was free — assign one from Classes." % b.name)
+        return Response({"ok": True, "booking": BookingSerializer(b).data})
+
+
+class AccountRequestViewSet(viewsets.ModelViewSet):
+    queryset = AccountRequest.objects.all().order_by("-created_at")
+    serializer_class = AccountRequestSerializer
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve", "decide", "update", "partial_update", "destroy"):
+            return [IsAdmin()]
+        return [AllowAny()]
+
+    def list(self, request, *args, **kwargs):
+        qs = self.filter_queryset(self.get_queryset())
+        return Response({"ok": True, "total": qs.count(),
+                         "requests": AccountRequestSerializer(qs[:200], many=True).data})
+
+    def perform_create(self, serializer):
+        r = serializer.save()
+        notify_admins("request", "New account request: %s (%s)." % (r.name, r.email))
+
+    def create(self, request, *args, **kwargs):
+        d = request.data if isinstance(request.data, dict) else {}
+        name = str(d.get("name") or "")[:80]
+        phone = str(d.get("phone") or "")[:30]
+        email = str(d.get("email") or "").strip().lower()
+        if not name or not phone:
+            return Response({"error": "missing_fields"}, status=400)
+        if len(phone) < 5:
+            return Response({"error": "bad_phone"}, status=400)
+        if email and "@" not in email:
+            return Response({"error": "bad_email"}, status=400)
+        if AccountRequest.objects.count() >= 2000:
+            return Response({"error": "full"}, status=400)
+        r = AccountRequest.objects.create(
+            name=name, phone=phone, email=email,
+            course=str(d.get("course") or "")[:120],
+            note=str(d.get("note") or "")[:500])
+        notify_admins("request", "New account request from %s%s."
+                      % (name, (" (" + r.course + ")") if r.course else ""))
+        return Response({"ok": True, "id": "RQ-%d" % r.id}, status=201)
+
+    @action(detail=True, methods=["post"])
+    def decide(self, request, pk=None):
+        r = self.get_object()
+        if not request.data.get("approve", True):
+            r.status = "rejected"
+            r.decided_at = timezone.now()
+            r.save()
+            return Response({"ok": True, "request": AccountRequestSerializer(r).data})
+        role = request.data.get("role")
+        if role not in ("parent", "teacher", "student", "admin"):
+            role = r.role if r.role in ("parent", "teacher", "student", "admin") else "parent"
+        email = (request.data.get("email") or r.email or "").strip().lower()
+        if not email or "@" not in email:
+            return Response({"error": "bad_email"}, status=400)
+        if User.objects.filter(email__iexact=email).exists():
+            return Response({"error": "email_taken"}, status=400)
+        pw = (request.data.get("password") or secrets.token_hex(4))[:200]
+        if len(pw) < 6:
+            return Response({"error": "weak_password"}, status=400)
+        user = User.objects.create_user(email=email, password=pw, name=r.name,
+                                        phone=r.phone, role=role, is_active=True,
+                                        is_staff=(role == "admin"))
+        if role == "teacher":
+            TeacherProfile.objects.filter(user__isnull=True, name=user.name).update(user=user)
+            TeacherProfile.objects.get_or_create(user=user)
+            notify(user, "approval", "Your teacher account is approved. Welcome to Noor-E-Quran!")
+        else:
+            adm = Admission.objects.create(
+                user=user, parent_name=r.name if role == "parent" else "",
+                phone=r.phone, course=r.course or "Noorani Qaida")
+            r.student_code = adm.code
+            notify(user, "admission",
+                   "Your admission is created. Student ID / Room ID: %s (%s). Use it to join class."
+                   % (adm.code, adm.course))
+            notify(user, "approval", "Your Noor-E-Quran account is approved (%s). Login with %s."
+                   % (role, email))
+        r.status = "approved"
+        r.decided_at = timezone.now()
+        r.login_email = email
+        r.save()
+        return Response({"ok": True, "request": AccountRequestSerializer(r).data})
+
+
+# ---------------------------------------------------------------- lessons & classroom
+
+class LessonViewSet(viewsets.ModelViewSet):
+    queryset = Lesson.objects.all().order_by("-starts_at")
+    serializer_class = LessonSerializer
+
+    def get_permissions(self):
+        if self.action in ("mark_attendance",):
+            return [AllowAny()]
+        return [IsAuthenticated()]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if self.action != "list":
+            return qs
+        u = self.request.user
+        # lazy auto-end
+        now = timezone.now()
+        Lesson.objects.filter(
+            status__in=("scheduled", "live"),
+            starts_at__lt=now - timedelta(minutes=120)).update(status="ended")
+        try:
+            frm = int(self.request.query_params.get("from", 0))
+        except ValueError:
+            frm = 0
+        try:
+            to = int(self.request.query_params.get("to", 0))
+        except ValueError:
+            to = 0
+        if frm:
+            qs = qs.filter(starts_at__gte=from_ms(frm))
+        if to:
+            qs = qs.filter(starts_at__lte=from_ms(to))
+        if u.role == "admin" or u.is_staff:
+            return qs[:200]
+        adm_codes = set(Admission.objects.filter(
+            Q(user=u) | Q(parent=u) | Q(email=u.email)).values_list("code", flat=True))
+        out = []
+        for lesson in qs[:400]:
+            if lesson.status not in ("scheduled", "live", "requested"):
+                if lesson.status not in ("scheduled", "live"):
+                    pass
+            if u.role == "teacher" and (lesson.teacher_id == u.id or lesson.teacher_name == u.name):
+                out.append(lesson)
+            elif lesson.student_uid == u.id:
+                out.append(lesson)
+            elif lesson.student_code and lesson.student_code in adm_codes:
+                out.append(lesson)
+            elif any((s.get("studentUid") == ("u-%d" % u.id) or s.get("studentId") in adm_codes)
+                     for s in (lesson.roster or [])):
+                out.append(lesson)
+            elif not lesson.student_uid and lesson.status == "scheduled" and not lesson.roster:
+                out.append(lesson)  # open group class
+            if len(out) >= 200:
+                break
+        return out
+
+    def list(self, request, *args, **kwargs):
+        lessons = list(self.get_queryset())
+        now = timezone.now()
+        live_ids = {l.id for l in lessons
+                    if l.status in ("scheduled", "live") and l.starts_at
+                    and now >= l.starts_at - timedelta(minutes=10)
+                    and now <= l.starts_at + timedelta(minutes=l.duration_min + 30)}
+        for l in lessons:
+            l.live = l.id in live_ids
+        ctx = {"live_ids": live_ids}
+        return Response({"ok": True, "lessons": LessonSerializer(lessons, many=True, context=ctx).data})
+
+    @action(detail=False, methods=["post"], permission_classes=[IsTeacherOrAdmin])
+    def schedule(self, request):
+        d = request.data
+        me = request.user
+        teacher_name = str(d.get("teacher") or "")[:80]
+        if not teacher_name and me.role == "teacher":
+            prof = getattr(me, "profile", None)
+            teacher_name = me.name
+        if not teacher_name:
+            return Response({"error": "missing_teacher"}, status=400)
+        teacher = User.objects.filter(Q(name__iexact=teacher_name) | Q(profile__name__iexact=teacher_name),
+                                      role="teacher").first()
+        student_code = str(d.get("studentId") or "")[:40]
+        student_uid = None
+        if student_code:
+            adm = reg_owner(student_code)
+            if not adm:
+                return Response({"error": "bad_student"}, status=400)
+            student_uid = adm.user_id
+        try:
+            start_ms = int(d.get("startTs") or 0)
+        except (TypeError, ValueError):
+            start_ms = 0
+        now = ms_now()
+        if not start_ms or start_ms < now - 86400000 or start_ms > now + 400 * 86400000:
+            return Response({"error": "bad_time"}, status=400)
+        try:
+            dur = max(15, min(180, int(d.get("durMin") or 30)))
+        except (TypeError, ValueError):
+            dur = 30
+        try:
+            seats = max(2, min(30, int(d.get("seats") or 2)))
+        except (TypeError, ValueError):
+            seats = 2
+        title = str(d.get("title") or "")[:120]
+        ltype = d.get("type")
+        lesson_type = "group" if (ltype == "group" or seats > 2 or title) else "individual"
+        room = str(d.get("room") or "")[:48] or None
+        lesson = Lesson.objects.create(
+            title=title, lesson_type=lesson_type, course=str(d.get("course") or "")[:60],
+            teacher=teacher, teacher_name=teacher_name, student_code=student_code,
+            student_uid=student_uid, roster=[], room=room or "class-temp",
+            seats=seats, starts_at=from_ms(start_ms), duration_min=dur, status="scheduled")
+        if not room:
+            lesson.room = "class-%d" % lesson.id
+            lesson.save()
+        if student_uid:
+            notify(User.objects.get(pk=student_uid), "lesson",
+                   "Class scheduled: %s with %s." % (lesson.course, teacher_name))
+        return Response({"ok": True, "lesson": LessonSerializer(lesson).data}, status=201)
+
+    @action(detail=False, methods=["post"])
+    def request_lesson(self, request):
+        d = request.data
+        me = request.user
+        if me.role not in ("parent", "teacher", "admin", "student"):
+            return Response({"error": "forbidden"}, status=403)
+        student_code = str(d.get("studentId") or "")[:40]
+        if student_code and not owns_reg(me, student_code) and me.role != "admin":
+            return Response({"error": "forbidden"}, status=403)
+        if not student_code:
+            adm = my_admission(me)
+            if not adm:
+                return Response({"error": "no_student"}, status=400)
+            student_code = adm.code
+        adm = reg_owner(student_code)
+        try:
+            start_ms = int(d.get("startTs") or 0)
+        except (TypeError, ValueError):
+            start_ms = 0
+        if not start_ms or start_ms < ms_now() - 3600000 or start_ms > ms_now() + 400 * 86400000:
+            return Response({"error": "bad_time"}, status=400)
+        try:
+            dur = max(15, min(180, int(d.get("durMin") or 30)))
+        except (TypeError, ValueError):
+            dur = 30
+        course = str(d.get("course") or "")[:60] or "Quran Class"
+        prof = reserve_teacher(course, start_ms, dur)
+        lesson = Lesson.objects.create(
+            lesson_type="individual", course=course,
+            teacher=prof.user if prof and prof.user else None,
+            teacher_name=prof.user.name if prof and prof.user else "",
+            student_code=student_code, student_uid=me.id,
+            roster=[{"studentId": student_code,
+                      "studentUid": ("u-%d" % adm.user_id) if adm else ("u-%d" % me.id),
+                      "name": adm.user.name if adm else me.name}],
+            room="class-temp", starts_at=from_ms(start_ms), duration_min=dur,
+            status="scheduled" if prof else "requested", auto=bool(prof),
+            note=str(d.get("note") or "")[:200])
+        lesson.room = "class-%d" % lesson.id
+        lesson.save()
+        notify_admins("lesson", "New class request for %s" % student_code)
+        if prof and prof.user:
+            notify(prof.user, "lesson", "Reserved for individual class: %s." % course)
+            notify(me, "lesson", "Individual class booked: %s with %s." % (course, prof.user.name))
+        return Response({"ok": True, "lesson": LessonSerializer(lesson).data}, status=201)
+
+    @action(detail=True, methods=["post"])
+    def confirm(self, request, pk=None):
+        if not (request.user.role in ("teacher", "admin") or request.user.is_staff):
+            return Response({"error": "forbidden"}, status=403)
+        lesson = self.get_object()
+        lesson.status = "scheduled"
+        if request.data.get("teacher"):
+            lesson.teacher_name = str(request.data["teacher"])[:80]
+        if not lesson.teacher_name:
+            lesson.teacher_name = request.user.name
+        lesson.save()
+        if lesson.student_uid:
+            notify(User.objects.get(pk=lesson.student_uid), "lesson",
+                   "Class confirmed: %s." % lesson.course)
+        return Response({"ok": True, "lesson": LessonSerializer(lesson).data})
+
+    @action(detail=True, methods=["post"])
+    def cancel(self, request, pk=None):
+        lesson = self.get_object()
+        me = request.user
+        can = (me.role == "admin" or
+               (me.role == "teacher" and (lesson.teacher_id == me.id or lesson.teacher_name == me.name)) or
+               lesson.student_uid == me.id)
+        if not can:
+            return Response({"error": "forbidden"}, status=403)
+        lesson.status = "cancelled"
+        lesson.save()
+        return Response({"ok": True})
+
+    @action(detail=True, methods=["post"])
+    def join_group(self, request, pk=None):
+        me = request.user
+        if me.role not in ("admin", "parent", "student"):
+            return Response({"error": "forbidden"}, status=403)
+        lesson = self.get_object()
+        student_code = str(request.data.get("studentId") or "")[:40]
+        if student_code and not owns_reg(me, student_code) and me.role != "admin":
+            return Response({"error": "forbidden"}, status=403)
+        if not student_code:
+            adm = my_admission(me)
+            if not adm:
+                return Response({"error": "no_student"}, status=400)
+            student_code = adm.code
+        is_group = lesson.lesson_type == "group" or lesson.seats > 2 or bool(lesson.title)
+        if not is_group:
+            return Response({"error": "not_group"}, status=400)
+        if lesson.status != "scheduled":
+            return Response({"error": "not_open"}, status=400)
+        roster = lesson.roster or []
+        if any(s.get("studentId") == student_code for s in roster):
+            return Response({"error": "already_enrolled"}, status=400)
+        if len(roster) >= (lesson.seats or 30):
+            return Response({"error": "group_full"}, status=400)
+        adm = reg_owner(student_code)
+        roster.append({"studentId": student_code,
+                        "studentUid": ("u-%d" % adm.user_id) if adm else ("u-%d" % me.id),
+                        "name": adm.user.name if adm else me.name})
+        lesson.lesson_type = "group"
+        lesson.roster = roster
+        lesson.save()
+        return Response({"ok": True, "lesson": LessonSerializer(lesson).data})
+
+    @action(detail=True, methods=["post"])
+    def leave_group(self, request, pk=None):
+        me = request.user
+        lesson = self.get_object()
+        student_code = str(request.data.get("studentId") or "")[:40]
+        roster = lesson.roster or []
+        idx = next((i for i, s in enumerate(roster) if s.get("studentId") == student_code), -1)
+        if idx < 0:
+            return Response({"error": "not_enrolled"}, status=404)
+        entry = roster[idx]
+        staff = (me.role == "admin" or
+                 (me.role == "teacher" and
+                  (lesson.teacher_id == me.id or lesson.teacher_name == me.name)))
+        if not (owns_reg(me, student_code) or entry.get("studentUid") == ("u-%d" % me.id) or staff):
+            return Response({"error": "forbidden"}, status=403)
+        roster.pop(idx)
+        lesson.roster = roster
+        lesson.save()
+        return Response({"ok": True, "lesson": LessonSerializer(lesson).data})
+
+    @action(detail=False, methods=["post"])
+    def mark_attendance(self, request):
+        d = request.data
+        room = str(d.get("room") or "")[:64]
+        role = str(d.get("role") or "student")[:16]
+        name = str(d.get("name") or "")[:60]
+        if not room:
+            return Response({"error": "missing_room"}, status=400)
+        now = timezone.now()
+
+        def norm(r):
+            return r[6:] if r.startswith("class:") else r
+
+        matched = None
+        for lesson in Lesson.objects.filter(
+                status__in=("scheduled", "requested", "live")).order_by("-starts_at")[:200]:
+            rid = lesson.room if lesson.room.startswith("c") and "class:" not in lesson.room else lesson.room
+            if norm(rid) != norm(room) and lesson.room != room:
+                continue
+            if not lesson.starts_at:
+                continue
+            if now < lesson.starts_at - timedelta(minutes=30):
+                continue
+            if now > lesson.starts_at + timedelta(minutes=lesson.duration_min + 30):
+                continue
+            matched = lesson
+            break
+        if not matched:
+            return Response({"ok": True, "matched": False})
+        if matched.status in ("scheduled", "requested") and now >= matched.starts_at - timedelta(minutes=30):
+            matched.status = "live"
+        if now > matched.starts_at + timedelta(minutes=matched.duration_min + 30):
+            matched.status = "ended"
+            matched.save()
+            return Response({"ok": True, "matched": False})
+        if role != "observer":
+            now_ms = ms_now()
+            if role == "teacher":
+                matched.t_in = now_ms
+            else:
+                matched.s_in = now_ms
+                who = str(d.get("studentId") or "")[:40] or matched.student_code
+                if who:
+                    att = matched.attended or {}
+                    if not att.get(who):
+                        att[who] = 1
+                        matched.attended = att
+                        Admission.objects.filter(code=who).update(
+                            attendance=models.F("attendance") + 1)
+            matched.save()
+        return Response({"ok": True, "matched": True,
+                         "lesson": {"id": "L-%d" % matched.id, "course": matched.course,
+                                    "teacher": matched.teacher_name}})
+
+    @action(detail=False, methods=["get"])
+    def live_rooms(self, request):
+        me = request.user
+        now = timezone.now()
+        out = []
+        adm_codes = set(Admission.objects.filter(
+            Q(user=me) | Q(parent=me) | Q(email=me.email)).values_list("code", flat=True))
+        for lesson in Lesson.objects.filter(status__in=("scheduled", "live")).order_by("starts_at")[:200]:
+            if not lesson.starts_at:
+                continue
+            if not (now >= lesson.starts_at - timedelta(minutes=10) and
+                    now <= lesson.starts_at + timedelta(minutes=lesson.duration_min + 30)):
+                continue
+            show = (me.role == "admin" or me.is_staff or
+                    (me.role == "teacher" and
+                     (lesson.teacher_id == me.id or lesson.teacher_name == me.name)) or
+                    lesson.student_uid == me.id or
+                    (lesson.student_code and lesson.student_code in adm_codes) or
+                    any(s.get("studentUid") == ("u-%d" % me.id) or s.get("studentId") in adm_codes
+                        for s in (lesson.roster or [])))
+            if not show and me.role == "parent" and me.email and lesson.student_code:
+                adm = reg_owner(lesson.student_code)
+                show = bool(adm and adm.email == me.email)
+            if not show:
+                continue
+            names = " ".join(s.get("name") or s.get("studentId", "") for s in (lesson.roster or []))
+            short = lesson.room[6:] if lesson.room.startswith("class:") else lesson.room
+            out.append({"room": "class:" + short, "short": short, "course": lesson.course or "",
+                        "teacher": lesson.teacher_name or "",
+                        "student": names, "since": ms_dt(lesson.starts_at),
+                        "members": [], "auto": True})
+            if len(out) >= 50:
+                break
+        out.sort(key=lambda x: x["since"])
+        return Response({"ok": True, "rooms": out})
+
+
+# ---------------------------------------------------------------- quizzes & homework
+
+class QuizViewSet(viewsets.ModelViewSet):
+    queryset = Quiz.objects.all().order_by("-created_at")
+    serializer_class = QuizSerializer
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve", "submit"):
+            return [IsAuthenticated()]
+        return [IsTeacherOrAdmin()]
+
+    def get_queryset(self):
+        return super().get_queryset().filter(active=True)
+
+    def get_serializer_class(self):
+        u = self.request.user
+        if self.action in ("list", "retrieve") and not (
+                getattr(u, "role", None) in ("teacher", "admin") or u.is_staff):
+            return QuizPublicSerializer
+        return QuizSerializer
+
+    def perform_create(self, serializer):
+        d = self.request.data
+        qs = d.get("questions", [])
+        if not isinstance(qs, list) or not (1 <= len(qs) <= 30):
+            raise serializers.ValidationError("bad_questions")
+        clean = []
+        for q in qs:
+            text = str((q or {}).get("q") or "")[:500]
+            ch = (q or {}).get("choices", [])
+            if not text or not isinstance(ch, list) or not (2 <= len(ch) <= 6):
+                raise serializers.ValidationError("bad_question")
+            try:
+                ans = int((q or {}).get("answer", 0))
+            except (TypeError, ValueError):
+                raise serializers.ValidationError("bad_answer")
+            if ans < 0 or ans >= len(ch):
+                raise serializers.ValidationError("bad_answer")
+            clean.append({"q": text, "choices": [str(c)[:200] for c in ch], "answer": ans})
+        serializer.save(questions=clean, by=self.request.user.name)
+
+    @action(detail=True, methods=["post"])
+    def submit(self, request, pk=None):
+        quiz = self.get_object()
+        me = request.user
+        if me.role not in ("admin", "teacher", "parent", "student"):
+            return Response({"error": "forbidden"}, status=403)
+        student_code = str(request.data.get("studentId") or "")[:40]
+        if student_code:
+            if not owns_reg(me, student_code) and me.role != "admin":
+                return Response({"error": "forbidden"}, status=403)
+        elif me.role != "admin":
+            return Response({"error": "forbidden"}, status=403)
+        target = me
+        if student_code:
+            adm = reg_owner(student_code)
+            if adm:
+                target = adm.user
+        answers = request.data.get("answers", [])
+        if not isinstance(answers, list):
+            return Response({"error": "bad_answers"}, status=400)
+        score = 0
+        for i, q in enumerate(quiz.questions[:30]):
+            try:
+                if i < len(answers) and int(answers[i]) == int(q.get("answer")):
+                    score += 1
+            except (TypeError, ValueError):
+                pass
+        total = len(quiz.questions)
+        Attempt.objects.create(quiz=quiz, user=target, student_code=student_code,
+                               answers=answers[:30], score=score, total=total)
+        return Response({"ok": True, "score": score, "total": total})
+
+
+class AttemptViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = Attempt.objects.all().order_by("-created_at")
+    serializer_class = AttemptSerializer
+
+    def get_queryset(self):
+        u = self.request.user
+        qs = super().get_queryset()
+        code = self.request.query_params.get("student_code") or self.request.query_params.get("studentId")
+        if code:
+            if u.role != "admin" and not owns_reg(u, code):
+                return qs.none()
+            qs = qs.filter(student_code=code)
+        if u.role == "admin" or u.is_staff:
+            return qs[:50]
+        return qs.filter(Q(user=u) | Q(user__parent=u))[:50]
+
+    def list(self, request, *args, **kwargs):
+        return Response({"ok": True, "attempts": AttemptSerializer(self.get_queryset(), many=True).data})
+
+
+class AssignmentViewSet(viewsets.ModelViewSet):
+    queryset = Assignment.objects.all().order_by("-created_at")
+    serializer_class = AssignmentSerializer
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return [IsAuthenticated()]
+        return [IsTeacherOrAdmin()]
+
+    def get_queryset(self):
+        u = self.request.user
+        qs = super().get_queryset()
+        if u.role == "admin" or u.is_staff:
+            return qs[:200]
+        if u.role == "teacher":
+            names = {u.name}
+            codes = set(Admission.objects.filter(teacher__in=names).values_list("code", flat=True))
+            return qs.filter(student_code__in=codes)[:200]
+        codes = set(Admission.objects.filter(
+            Q(user=u) | Q(parent=u) | Q(email=u.email)).values_list("code", flat=True))
+        return qs.filter(student_code__in=codes)[:200]
+
+    def list(self, request, *args, **kwargs):
+        return Response({"ok": True, "assignments": AssignmentSerializer(self.get_queryset(), many=True).data})
+
+    def perform_create(self, serializer):
+        d = self.request.data
+        code = str(d.get("studentId") or "")[:40]
+        if not reg_owner(code):
+            raise serializers.ValidationError("bad_student")
+        a = serializer.save(student_code=code, title=str(d.get("title") or "")[:120] or "Homework",
+                            desc=str(d.get("desc") or "")[:1000],
+                            due_ts=int(d.get("dueTs") or 0), status="assigned",
+                            by=self.request.user.name)
+        adm = reg_owner(code)
+        if adm:
+            notify(adm.user, "homework", "New homework: %s for %s" % (a.title, adm.user.name))
+
+    @action(detail=True, methods=["post"])
+    def submit(self, request, pk=None):
+        a = self.get_object()
+        me = request.user
+        if not owns_reg(me, a.student_code) and me.role != "admin":
+            return Response({"error": "forbidden"}, status=403)
+        a.work = str(request.data.get("work") or "")[:2000]
+        a.status = "submitted"
+        a.save()
+        return Response({"ok": True})
+
+    @action(detail=True, methods=["post"], permission_classes=[IsTeacherOrAdmin])
+    def grade(self, request, pk=None):
+        a = self.get_object()
+        a.grade = str(request.data.get("grade") or "")[:20]
+        a.feedback = str(request.data.get("feedback") or "")[:1000]
+        a.status = "graded"
+        a.save()
+        adm = reg_owner(a.student_code)
+        if adm:
+            notify(adm.user, "homework", "Homework graded (%s): %s" % (a.grade, a.title))
+        return Response({"ok": True})
+
+
+# ---------------------------------------------------------------- certs, money, messages, feedback
+
+class CertViewSet(viewsets.ModelViewSet):
+    queryset = Cert.objects.all().order_by("-created_at")
+    serializer_class = CertSerializer
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return [IsAuthenticated()]
+        if self.action == "verify":
+            return [AllowAny()]
+        return [IsTeacherOrAdmin()]
+
+    @action(detail=False, methods=["post"])
+    def issue(self, request):
+        code = str(request.data.get("studentId") or "")[:40]
+        adm = reg_owner(code)
+        if not adm:
+            return Response({"error": "bad_student"}, status=400)
+        c = Cert.objects.create(
+            user=adm.user, student_code=code, student_name=adm.user.name,
+            course=str(request.data.get("course") or "")[:60] or adm.course,
+            teacher=request.user.name, note=str(request.data.get("note") or "")[:300])
+        notify(adm.user, "certificate",
+               "Certificate issued for %s (%s). Code: %s" % (adm.user.name, c.course, c.code))
+        return Response({"ok": True, "certificate": {"code": c.code, "studentName": adm.user.name,
+                                         "course": c.course, "teacher": c.teacher,
+                                         "ts": ms_dt(c.created_at)}})
+
+    @action(detail=False, methods=["get"])
+    def verify(self, request):
+        code = "".join(ch for ch in (request.query_params.get("code") or "").upper()
+                       if ch.isalnum() or ch == "-")[:20]
+        c = Cert.objects.filter(code__iexact=code).first()
+        if not c:
+            return Response({"ok": True, "valid": False})
+        return Response({"ok": True, "valid": True, "certificate": {
+            "code": c.code, "studentName": c.student_name, "course": c.course,
+            "teacher": c.teacher, "ts": ms_dt(c.created_at)}})
+
+
+class InvoiceViewSet(viewsets.ModelViewSet):
+    queryset = Invoice.objects.all().order_by("-created_at")
+    serializer_class = InvoiceSerializer
+    lookup_field = "ref"
+    lookup_url_kwarg = "pk"
+
+    def get_permissions(self):
+        if self.action in ("create", "update", "partial_update", "destroy"):
+            return [IsTeacherOrAdmin()]
+        return [IsAuthenticated()]
+
+    def get_queryset(self):
+        u = self.request.user
+        qs = super().get_queryset()
+        if u.role == "admin" or u.is_staff:
+            return qs[:200]
+        if u.role == "teacher":
+            names = {u.name}
+            codes = set(Admission.objects.filter(teacher__in=names).values_list("code", flat=True))
+            return qs.filter(student_code__in=codes)[:200]
+        kids = list(u.children.values_list("id", flat=True)) + [u.id]
+        return qs.filter(student_id__in=kids)[:200]
+
+    def list(self, request, *args, **kwargs):
+        return Response({"ok": True, "invoices": InvoiceSerializer(self.get_queryset(), many=True).data})
+
+    @action(detail=False, methods=["post"], permission_classes=[IsTeacherOrAdmin])
+    def save(self, request):
+        d = request.data
+        me = request.user
+        code = str(d.get("studentId") or "")[:40]
+        adm = reg_owner(code)
+        if not adm:
+            return Response({"error": "bad_student"}, status=400)
+        try:
+            amount = max(1, min(10000, int(d.get("amount") or 0)))
+        except (TypeError, ValueError):
+            return Response({"error": "bad_amount"}, status=400)
+        try:
+            due_ts = int(d.get("dueTs") or (ms_now() + 7 * 86400000))
+        except (TypeError, ValueError):
+            due_ts = ms_now() + 7 * 86400000
+        ref = str(d.get("id") or "")
+        inv = Invoice.objects.filter(ref=ref).first() if ref else None
+        if inv:
+            inv.student = adm.user
+            inv.student_code = code
+            inv.student_uid = adm.user_id
+            inv.title = str(d.get("title") or "")[:120] or "Monthly fee"
+            inv.amount = amount
+            inv.due_ts = due_ts
+            inv.note = str(d.get("note") or "")[:300]
+            inv.admission = bool(d.get("admission"))
+            inv.save()
+        else:
+            inv = Invoice.objects.create(
+                student=adm.user, student_code=code, student_uid=adm.user_id,
+                title=str(d.get("title") or "")[:120] or "Monthly fee", amount=amount,
+                due_ts=due_ts, note=str(d.get("note") or "")[:300],
+                admission=bool(d.get("admission")), by=me.name)
+            if not d.get("admission"):
+                s = SiteSettings.load()
+                pct = max(0, min(90, s.family_discount_pct))
+                need = max(2, min(20, s.family_discount_min_kids))
+                if pct > 0:
+                    fam_key = adm.parent_id or adm.user_id
+                    kids = Admission.objects.filter(
+                        Q(parent_id=fam_key) | Q(user_id=fam_key)).count()
+                    if kids >= need:
+                        inv.amount = max(1, round(amount * (100 - pct) / 100))
+                        inv.discount_pct = pct
+                        inv.family_kids = kids
+                        inv.note = ((inv.note + " " if inv.note else "") +
+                                    "Family discount %d%% applied (%d family admissions)."
+                                    % (pct, kids))[:300]
+                        inv.save()
+            notify(adm.user, "fee", "New fee: %s $%s for %s." % (inv.title, inv.amount, adm.user.name))
+        return Response({"ok": True, "invoice": InvoiceSerializer(inv).data})
+
+    @action(detail=True, methods=["post"])
+    def pay(self, request, pk=None):
+        inv = self.get_object()
+        me = request.user
+        if not (me.role in ("admin", "teacher") or owns_reg(me, inv.student_code)):
+            return Response({"error": "forbidden"}, status=403)
+        inv.status = "paid"
+        inv.paid_at = timezone.now()
+        inv.method = str(request.data.get("method") or "")[:30] or "demo"
+        inv.save()
+        notify(inv.student, "fee", "Fee received: %s $%s (%s). Jazakum Allahu Khairan!"
+               % (inv.title, inv.amount, inv.ref))
+        return Response({"ok": True, "invoice": InvoiceSerializer(inv).data})
+
+
+class MessageViewSet(viewsets.ModelViewSet):
+    queryset = Message.objects.all()
+    serializer_class = MessageSerializer
+    http_method_names = ["get", "post", "head", "options"]
+
+    def get_queryset(self):
+        u = self.request.user
+        qs = super().get_queryset().filter(Q(sender=u) | Q(recipient=u))
+        box = self.request.query_params.get("box", "all")
+        if box == "unread":
+            qs = qs.filter(recipient=u, read=False)
+        other = self.request.query_params.get("with")
+        if other:
+            try:
+                oid = num(other)
+                qs = qs.filter(Q(sender_id=oid, recipient=u) | Q(sender=u, recipient_id=oid))
+            except (TypeError, ValueError):
+                qs = qs.none()
+        return qs.order_by("created_at")
+
+    def perform_create(self, serializer):
+        to = self.request.data.get("to") or self.request.data.get("recipient")
+        try:
+            tou = User.objects.get(pk=num(to), is_active=True)
+        except (User.DoesNotExist, TypeError, ValueError):
+            raise serializers.ValidationError("not_found")
+        if tou.id == self.request.user.id:
+            raise serializers.ValidationError("bad_request")
+        m = serializer.save(sender=self.request.user, recipient=tou)
+        notify(tou, "message", "New message from %s: %s."
+               % (self.request.user.name, m.text[:80]))
+
+    @action(detail=False, methods=["get"])
+    def contacts(self, request):
+        me = request.user
+        teacher_names = set()
+        if me.role == "teacher":
+            prof = getattr(me, "profile", None)
+            if prof:
+                teacher_names.add(prof.display_name())
+            teacher_names.add(me.name)
+        linked_parent_ids = set()
+        if me.role == "teacher":
+            for adm in Admission.objects.filter(teacher__in=teacher_names):
+                linked_parent_ids.add(adm.user_id)
+                if adm.parent_id:
+                    linked_parent_ids.add(adm.parent_id)
+            for lesson in Lesson.objects.filter(teacher=me):
+                linked_parent_ids.add(lesson.student_uid)
+        out, seen = [], set()
+
+        def add(u):
+            if not u or u.id in seen or u.id == me.id or not u.is_active:
+                return
+            seen.add(u.id)
+            out.append({"id": uid_of(u), "name": u.name, "role": u.role})
+
+        for u in User.objects.all().order_by("name")[:500]:
+            if me.role == "admin" or me.is_staff:
+                add(u)
+            elif me.role in ("parent", "student") and u.role in ("teacher", "admin"):
+                add(u)
+            elif me.role == "teacher" and u.role == "admin":
+                add(u)
+            elif me.role == "teacher" and u.role == "parent" and u.id in linked_parent_ids:
+                add(u)
+            if len(out) >= 200:
+                break
+        return Response({"ok": True, "contacts": out})
+
+    @action(detail=False, methods=["get"])
+    def threads(self, request):
+        me = request.user
+        msgs = Message.objects.filter(Q(sender=me) | Q(recipient=me)).order_by("-created_at")[:500]
+        threads = {}
+        for m in msgs:
+            other = m.recipient if m.sender_id == me.id else m.sender
+            key = other.id
+            if key not in threads:
+                threads[key] = {"withUid": uid_of(other), "withName": other.name,
+                                 "withRole": other.role, "lastText": m.text,
+                                 "lastTs": ms_dt(m.created_at), "unread": 0}
+            if m.recipient_id == me.id and not m.read:
+                threads[key]["unread"] += 1
+        out = sorted(threads.values(), key=lambda t: t["lastTs"], reverse=True)[:30]
+        return Response({"ok": True, "threads": out})
+
+    @action(detail=False, methods=["get"])
+    def history(self, request):
+        me = request.user
+        with_uid = request.query_params.get("withUid") or request.query_params.get("with")
+        if not with_uid:
+            return Response({"error": "missing_fields"}, status=400)
+        try:
+            oid = num(with_uid)
+        except (TypeError, ValueError):
+            return Response({"error": "missing_fields"}, status=400)
+        msgs = list(Message.objects.filter(
+            Q(sender=me, recipient_id=oid) | Q(sender_id=oid, recipient=me)
+        ).order_by("created_at"))
+        Message.objects.filter(sender_id=oid, recipient=me, read=False).update(read=True)
+        other = User.objects.filter(pk=oid).first()
+        return Response({"ok": True, "messages": MessageSerializer(msgs, many=True).data,
+                         "other": {"id": uid_of(other), "name": other.name,
+                                   "role": other.role} if other else None})
+
+    @action(detail=False, methods=["post"])
+    def mark_read(self, request):
+        me = request.user
+        uid = request.data.get("withUid") or request.data.get("id")
+        if not uid or uid == "all":
+            Message.objects.filter(recipient=me, read=False).update(read=True)
+        else:
+            try:
+                Message.objects.filter(sender_id=num(uid), recipient=me).update(read=True)
+            except (TypeError, ValueError):
+                pass
+        return Response({"ok": True})
+
+
+class MaterialViewSet(viewsets.ModelViewSet):
+    queryset = Material.objects.all().order_by("-created_at")
+    serializer_class = MaterialSerializer
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return [IsAuthenticated()]
+        if self.action == "destroy":
+            return [IsAdmin()]
+        return [IsTeacherOrAdmin()]
+
+    def list(self, request, *args, **kwargs):
+        return Response({"ok": True, "materials": MaterialSerializer(
+            self.get_queryset()[:200], many=True).data})
+
+    def perform_create(self, serializer):
+        d = self.request.data
+        kind = str(d.get("kind") or "text")[:16]
+        if kind not in ("text", "link", "video"):
+            kind = "text"
+        serializer.save(kind=kind, by=self.request.user.name)
+
+
+class ComplaintViewSet(viewsets.ModelViewSet):
+    queryset = Complaint.objects.all().order_by("-created_at")
+    serializer_class = ComplaintSerializer
+    http_method_names = ["get", "post", "head", "options"]
+
+    def get_queryset(self):
+        u = self.request.user
+        qs = super().get_queryset()
+        if u.role == "admin" or u.is_staff:
+            return qs[:200]
+        return qs.filter(Q(from_user=u) | Q(against=u))[:200]
+
+    def list(self, request, *args, **kwargs):
+        return Response({"ok": True, "complaints": ComplaintSerializer(self.get_queryset(), many=True).data})
+
+    def perform_create(self, serializer):
+        me = self.request.user
+        text = str(self.request.data.get("text") or "")[:2000].strip()
+        if not text:
+            raise serializers.ValidationError("missing_fields")
+        kind = "feedback" if str(self.request.data.get("kind") or "") == "feedback" else "complaint"
+        against = None
+        auid = self.request.data.get("againstUid") or self.request.data.get("against")
+        if auid:
+            try:
+                against = User.objects.get(pk=num(auid), is_active=True)
+            except (User.DoesNotExist, TypeError, ValueError):
+                raise serializers.ValidationError("not_found")
+        c = serializer.save(from_user=me, kind=kind, text=text, against=against)
+        notify_admins("complaint", "New %s from %s%s." % (
+            kind, me.name, (" against " + against.name) if against else ""))
+        if against:
+            notify(against, "complaint",
+                   "A %s mentions you (%s). Admin will review." % (kind, "CP-%d" % c.id))
+
+    @action(detail=True, methods=["post"])
+    def respond(self, request, pk=None):
+        c = self.get_object()
+        me = request.user
+        is_admin = me.role == "admin" or me.is_staff
+        if not is_admin and not (me.role == "teacher" and c.against_id == me.id):
+            return Response({"error": "forbidden"}, status=403)
+        if request.data.get("reply") is not None:
+            c.reply = str(request.data["reply"])[:1000]
+        if request.data.get("resolve") is not None and is_admin:
+            c.status = "resolved" if request.data["resolve"] else "open"
+        c.save()
+        notify(c.from_user, "complaint", "Update on your %s: %s."
+               % (c.kind, "resolved" if c.status == "resolved" else "replied"))
+        return Response({"ok": True, "complaint": ComplaintSerializer(c).data})
+
+
+class PayrollViewSet(viewsets.ModelViewSet):
+    queryset = Payroll.objects.all().order_by("-created_at")
+    serializer_class = PayrollSerializer
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return [IsAuthenticated()]
+        if self.action == "pay":
+            return [IsAdmin()]
+        return [IsAdmin()]
+
+    def get_queryset(self):
+        u = self.request.user
+        qs = super().get_queryset()
+        if u.role == "admin" or u.is_staff:
+            return qs[:200]
+        if u.role == "teacher":
+            return qs.filter(teacher=u)[:200]
+        return qs.none()
+
+    def list(self, request, *args, **kwargs):
+        return Response({"ok": True, "payrolls": PayrollSerializer(self.get_queryset(), many=True).data})
+
+    def perform_create(self, serializer):
+        d = self.request.data
+        try:
+            teacher = User.objects.get(pk=num(d.get("teacherUid") or d.get("teacher")), is_active=True)
+        except (User.DoesNotExist, TypeError, ValueError):
+            raise serializers.ValidationError("bad_teacher")
+        try:
+            amount = max(1, min(100000, int(d.get("amount") or 0)))
+        except (TypeError, ValueError):
+            raise serializers.ValidationError("bad_amount")
+        p = serializer.save(teacher=teacher, amount=amount,
+                            period=str(d.get("period") or "")[:60] or "Monthly",
+                            note=str(d.get("note") or "")[:300], by=self.request.user.name)
+        notify(teacher, "salary", "Salary added: $%d for %s." % (amount, p.period))
+
+    @action(detail=True, methods=["post"])
+    def pay(self, request, pk=None):
+        p = self.get_object()
+        p.status = "paid"
+        p.paid_at = timezone.now()
+        p.save()
+        notify(p.teacher, "salary", "Salary paid: $%s for %s. Jazakum Allahu Khairan!"
+               % (p.amount, p.period))
+        return Response({"ok": True, "payroll": PayrollSerializer(p).data})
+
+
+class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = NotificationSerializer
+    http_method_names = ["get", "post", "head", "options"]
+
+    def get_queryset(self):
+        return Notification.objects.filter(user=self.request.user)[:50]
+
+    def list(self, request, *args, **kwargs):
+        notifs = list(self.get_queryset())
+        unread = Notification.objects.filter(user=request.user, read=False).count()
+        return Response({"ok": True, "notifications": NotificationSerializer(notifs, many=True).data,
+                         "unread": unread})
+
+    @action(detail=False, methods=["post"])
+    def mark_read(self, request):
+        nid = request.data.get("id")
+        if not nid or nid == "all":
+            Notification.objects.filter(user=request.user, read=False).update(read=True)
+        else:
+            try:
+                Notification.objects.filter(user=request.user, pk=num(nid)).update(read=True)
+            except (TypeError, ValueError):
+                pass
+        return Response({"ok": True})

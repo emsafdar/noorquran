@@ -1,0 +1,155 @@
+"""Django settings for the NoorQuran Academy backend.
+
+Local:  no env vars needed — SQLite file next to manage.py + in-memory channels.
+Vercel: set DATABASE_URL (Postgres) and REDIS_URL (shared channel layer).
+No Docker is required in either case.
+"""
+import os
+from pathlib import Path
+
+import dj_database_url
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+ON_VERCEL = os.environ.get("VERCEL") == "1"
+
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "dev-only-insecure-secret-key")
+DEBUG = os.environ.get("DJANGO_DEBUG", "0" if ON_VERCEL else "1") == "1"
+
+# Deployed Vercel backend. Django expects a bare hostname here — no scheme or
+# trailing slash. Derived origin is used for CSRF below.
+BACKEND_HOST = "noorquran-flame.vercel.app"
+BACKEND_ORIGIN = "https://" + BACKEND_HOST
+
+_default_hosts = ".vercel.app" if ON_VERCEL else "*"
+ALLOWED_HOSTS = [h.strip() for h in os.environ.get("DJANGO_ALLOWED_HOSTS", _default_hosts).split(",")]
+if BACKEND_HOST not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(BACKEND_HOST)
+
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "django.contrib.staticfiles",
+    "rest_framework",
+    "rest_framework.authtoken",
+    "corsheaders",
+    "channels",
+    "academy",
+]
+
+MIDDLEWARE = [
+    "corsheaders.middleware.CorsMiddleware",
+    "django.middleware.security.SecurityMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.common.CommonMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "django.contrib.messages.middleware.MessageMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
+]
+
+ROOT_URLCONF = "config.urls"
+
+TEMPLATES = [
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "DIRS": [],
+        "APP_DIRS": True,
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.debug",
+                "django.template.context_processors.request",
+                "django.contrib.auth.context_processors.auth",
+                "django.contrib.messages.context_processors.messages",
+            ],
+        },
+    },
+]
+
+WSGI_APPLICATION = "config.wsgi.application"
+ASGI_APPLICATION = "config.asgi.application"  # Vercel prefers ASGI (needed for WebSockets)
+
+# --- Database -------------------------------------------------------------
+# Locally: a writable SQLite file inside the project.
+# On Vercel / any host: DATABASE_URL from Vercel Postgres, Neon, Supabase, etc.
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if DATABASE_URL:
+    DATABASES = {
+        "default": dj_database_url.config(
+            default=DATABASE_URL,
+            conn_max_age=600,
+            ssl_require=True,
+        )
+    }
+else:
+    DB_PATH = os.environ.get("NOORQURAN_DB_PATH") or str(BASE_DIR / "db.sqlite3")
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": DB_PATH,
+        }
+    }
+
+AUTH_USER_MODEL = "academy.User"
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+AUTH_PASSWORD_VALIDATORS = [
+    {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
+     "OPTIONS": {"min_length": 6}},
+]
+
+# --- Realtime -------------------------------------------------------------
+# Local: in-process, no Redis server. Vercel/multi-instance: hosted Redis so
+# room/chat messages reach every function instance.
+REDIS_URL = os.environ.get("REDIS_URL", "")
+if REDIS_URL:
+    CHANNEL_LAYERS = {
+        "default": {
+            "BACKEND": "channels_redis.core.RedisChannelLayer",
+            "CONFIG": {"hosts": [REDIS_URL]},
+        }
+    }
+else:
+    CHANNEL_LAYERS = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}
+
+REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": [
+        "rest_framework.authentication.TokenAuthentication",
+    ],
+    "DEFAULT_PERMISSION_CLASSES": [
+        "rest_framework.permissions.IsAuthenticated",
+    ],
+    "DEFAULT_THROTTLE_RATES": {
+        "review": "5/hour",
+    },
+}
+
+# --- Browser access -------------------------------------------------------
+# The deployed Cloudflare frontend. Stored without a trailing slash because
+# CORS/CSRF origins must be scheme://host (optionally :port).
+FRONTEND_ORIGIN = "https://late-pine-4c0b.safdar-isl08.workers.dev"
+
+_cors = [o.strip().rstrip("/") for o in os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+if not _cors and ON_VERCEL:
+    # Also allow Cloudflare Pages preview domains when no env var is set.
+    _cors = ["https://*.pages.dev"]
+if FRONTEND_ORIGIN not in _cors:
+    _cors.append(FRONTEND_ORIGIN)
+CORS_ALLOWED_ORIGINS = _cors
+CORS_ALLOW_ALL_ORIGINS = not CORS_ALLOWED_ORIGINS and DEBUG
+CSRF_TRUSTED_ORIGINS = list(CORS_ALLOWED_ORIGINS) + [
+    "https://*.vercel.app" if ON_VERCEL else None,
+    BACKEND_ORIGIN,
+]
+CSRF_TRUSTED_ORIGINS = [o for o in CSRF_TRUSTED_ORIGINS if o]
+
+LANGUAGE_CODE = "en-us"
+TIME_ZONE = "UTC"
+USE_I18N = True
+USE_TZ = True
+
+STATIC_URL = "/static/"
+STATIC_ROOT = BASE_DIR / "staticfiles"
