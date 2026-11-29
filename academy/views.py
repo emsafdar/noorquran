@@ -1429,8 +1429,15 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 cr.status="scheduled"; cr.assigned_teacher=first_lesson.teacher; cr.lesson=first_lesson; cr.decided_at=timezone.now()
                 adm.teacher=first_lesson.teacher_name; adm.save(update_fields=["teacher"])
             cr.save()
-            for t in {s.teacher for s in slots_src if s.teacher_id}:
+            slot_teachers = {s.teacher for s in slots_src if s.teacher_id}
+            for t in slot_teachers:
                 notify(t, "fee_wait", "Student %s selected fixed package %s. Fee voucher %s ($%s) waiting for payment." % (adm.user.name, pkg.name, inv.ref, inv.amount))
+            if not slot_teachers:
+                notify_admins("package_selected", "Student %s (%s) selected fixed package %s (%s). No timetable teacher assigned; admin arrangement needed. Fee voucher %s ($%s)." % (adm.user.name, adm.code, pkg.name, course, inv.ref, inv.amount))
+                for teacher in active_teachers_for_course(course):
+                    notify(teacher, "availability", "New fixed package request: %s (%s) • %s • %s. Admin may assign/confirm class; fee voucher is waiting for payment." % (adm.user.name, adm.code, course, pkg.name))
+            else:
+                notify_admins("package_selected", "Student %s (%s) selected fixed package %s (%s). Fee voucher %s ($%s) waiting for payment." % (adm.user.name, adm.code, pkg.name, course, inv.ref, inv.amount))
             notify_family(cr, "fee_voucher", "Fixed package %s selected. Fee voucher %s ($%s) generated. Pay fee to start class." % (pkg.name, inv.ref, inv.amount))
             data = ClassRequestSerializer(cr, context={"request": request}).data
             return Response({"ok": True, "request": data, "invoice": InvoiceSerializer(inv).data}, status=201)
