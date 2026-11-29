@@ -1,34 +1,102 @@
 """Realtime classroom: video-call signaling + chat + whiteboard sync.
 
 Connect to: ws(s)://HOST/ws/class/<room>/
-Messages are JSON: {"t": "signal"|"chat"|"sync"|"join"|"leave", ...}
-They are relayed to everyone else in the same room group.
+Authenticate with the API token as a WebSocket subprotocol: `nq-<40 hex chars>`.
+This keeps the token out of URLs/proxy logs. A room id alone is not a credential:
+the token user must belong to the lesson and the lesson must be open.
 
-Set REDIS_URL to a hosted Redis instance (e.g. Vercel Marketplace Redis) so
-group broadcasts reach every server instance. Roster presence below is held in
-each process; clients should refresh it on reconnect.
+Set REDIS_URL to a hosted Redis instance so group broadcasts reach every
+server instance. Roster presence below is held in each process.
 """
+import re
+
+from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
+from rest_framework.authtoken.models import Token
+from urllib.parse import parse_qs
+
+from .access import lesson_for_room, role_for_room, user_can_join_lesson
 
 # room_group -> {channel_name: {clientId, name, role}}
 ROOMS = {}
+
+TOKEN_SUBPROTOCOL = re.compile(r"^nq-([0-9a-fA-F]{40})$")
+CLOSE_UNAUTHENTICATED = 4401
+CLOSE_FORBIDDEN = 4403
+CLOSE_NO_LESSON = 4404
+
+
+def _offered_token(scope):
+    """Return (token_key, subprotocol_to_accept) from the handshake."""
+    for value in scope.get("subprotocols", []) or []:
+        match = TOKEN_SUBPROTOCOL.match(str(value))
+        if match:
+            return match.group(1).lower(), str(value)
+    # Legacy query-string tokens still work for older clients but are not
+    # emitted by the current frontend (URLs end up in logs).
+    query = parse_qs((scope.get("query_string") or b"").decode("latin-1"))
+    key = (query.get("token") or [None])[0]
+    if key and TOKEN_SUBPROTOCOL.fullmatch("nq-" + key):
+        return key.lower(), None
+    return None, None
+
+
+@database_sync_to_async
+def _user_from_token(key):
+    if not key:
+        return None
+    try:
+        token = Token.objects.select_related("user").get(key=key)
+    except Token.DoesNotExist:
+        return None
+    return token.user if token.user.is_active else None
+
+
+@database_sync_to_async
+def _session_user(user):
+    if user and getattr(user, "is_authenticated", False) and getattr(user, "is_active", False):
+        return user
+    return None
 
 
 class ClassroomConsumer(AsyncJsonWebsocketConsumer):
     async def connect(self):
         self.room = self.scope["url_route"]["kwargs"]["room"][:64]
+        key, subprotocol = _offered_token(self.scope)
+        user = await _user_from_token(key)
+        if user is None:
+            user = await _session_user(self.scope.get("user"))
+        if user is None:
+            await self.close(code=CLOSE_UNAUTHENTICATED)
+            return
+
+        lesson = await database_sync_to_async(lesson_for_room)(self.room)
+        if lesson is None:
+            await self.close(code=CLOSE_NO_LESSON)
+            return
+        if not await database_sync_to_async(user_can_join_lesson)(user, lesson):
+            await self.close(code=CLOSE_FORBIDDEN)
+            return
+
+        self.user = user
+        # Never take role/name from the client; derive both from the token.
+        self.server_role = role_for_room(user)
+        self.server_name = (user.name or "Student")[:60]
         self.group = "class_%s" % "".join(
             c if (c.isalnum() or c in "-_") else "_" for c in self.room
         )
         await self.channel_layer.group_add(self.group, self.channel_name)
-        await self.accept()
+        await self.accept(subprotocol=subprotocol)
 
     async def disconnect(self, close_code):
-        info = ROOMS.get(self.group, {}).pop(self.channel_name, None)
-        await self.channel_layer.group_discard(self.group, self.channel_name)
+        group = getattr(self, "group", None)
+        if not group:
+            return
+        info = ROOMS.get(group, {}).pop(self.channel_name, None)
+        await self.channel_layer.group_discard(group, self.channel_name)
         if info:
             await self.channel_layer.group_send(
-                self.group,
+                group,
                 {"type": "room.event", "event": "leave",
                  "room": self.room, "clientId": info.get("clientId"),
                  "name": info.get("name"), "role": info.get("role")},
@@ -40,8 +108,8 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
             return
         if kind == "join":
             info = {"clientId": str(content.get("clientId", ""))[:32],
-                    "name": str(content.get("name", "Guest"))[:60],
-                    "role": str(content.get("role", ""))[:16]}
+                    "name": self.server_name,
+                    "role": self.server_role}
             ROOMS.setdefault(self.group, {})[self.channel_name] = info
             members = [{"id": v["clientId"], "name": v["name"], "role": v["role"]}
                        for v in ROOMS[self.group].values() if v.get("clientId")]
@@ -86,32 +154,19 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
 
 
 class NotifyConsumer(AsyncJsonWebsocketConsumer):
-    """Live notification bell. Connect to ws(s)://HOST/ws/notifs/?token=<token>."""
+    """Live notification bell. Token comes from the `nq-<token>` subprotocol."""
 
     async def connect(self):
-        user = self.scope.get("user")
-        if not user or user.is_anonymous:
-            # Token login via ?token=... (browser has no session cookie).
-            from urllib.parse import parse_qs
-
-            from channels.db import database_sync_to_async
-            from rest_framework.authtoken.models import Token
-
-            query = parse_qs(self.scope.get("query_string", b"").decode())
-            key = (query.get("token") or [None])[0]
-            if key:
-                try:
-                    token = await database_sync_to_async(
-                        Token.objects.select_related("user").get)(key=key)
-                    user = token.user
-                except Token.DoesNotExist:
-                    user = None
-        if not user or user.is_anonymous:
-            await self.close()
+        key, subprotocol = _offered_token(self.scope)
+        user = await _user_from_token(key)
+        if user is None:
+            user = await _session_user(self.scope.get("user"))
+        if user is None:
+            await self.close(code=CLOSE_UNAUTHENTICATED)
             return
         self.group = "user_%d" % user.id
         await self.channel_layer.group_add(self.group, self.channel_name)
-        await self.accept()
+        await self.accept(subprotocol=subprotocol)
 
     async def disconnect(self, close_code):
         if hasattr(self, "group"):

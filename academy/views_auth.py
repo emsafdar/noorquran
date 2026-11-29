@@ -3,7 +3,6 @@
 Response shapes mirror the previous server's RPCs ({ok, token, user} etc.)
 so the existing frontend works unchanged through the API adapter.
 """
-import re
 import secrets
 
 from asgiref import sync
@@ -104,41 +103,48 @@ def teacher_login_name(user):
     return user.name
 
 
-def name_from_email(email):
-    local = (email or "").split("@")[0]
-    local = re.sub(r"[._-]+", " ", local).strip()
-    return local[:80]
-
-
 # ---------------------------------------------------------------- auth
 
-class TeacherSignupView(APIView):
-    """Instant teacher self-registration (email + password, active at once).
-    Name defaults to the email local part, like the previous server."""
+class TeacherApplyView(APIView):
+    """Apply to teach. No login is created until an admin approves the request."""
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "teacher_apply"
 
     def post(self, request):
+        name = (request.data.get("name") or "").strip()[:80]
         email = (request.data.get("email") or "").strip().lower()
-        password = request.data.get("password") or ""
-        name = (request.data.get("name") or "").strip()[:80] or name_from_email(email) or "Teacher"
-        if not email or not password:
+        phone = (request.data.get("phone") or "").strip()[:30]
+        if not name or not email or not phone:
             return Response({"error": "missing_fields"}, status=400)
-        if User.objects.filter(email=email).exists():
-            return Response({"error": "email_taken"}, status=400)
-        if len(password) < 6:
-            return Response({"error": "weak_password"}, status=400)
-        user = User.objects.create_user(
-            email=email, password=password, name=name,
-            phone=(request.data.get("phone") or "")[:30], role="teacher",
-            is_active=True)
-        notify_admins("teacher", "New teacher registration: %s — assign courses from Admin." % name)
-        token, _ = Token.objects.get_or_create(user=user)
-        return Response({"ok": True, "token": token.key, "user": UserSerializer(user).data})
+        if "@" not in email:
+            return Response({"error": "bad_email"}, status=400)
+        if len(phone) < 5:
+            return Response({"error": "bad_phone"}, status=400)
+        if AccountRequest.objects.filter(
+            email__iexact=email, role="teacher", status="open"
+        ).exists() or User.objects.filter(email__iexact=email).exists():
+            return Response({"error": "already_applied"}, status=400)
+        if AccountRequest.objects.count() >= 2000:
+            return Response({"error": "full"}, status=400)
+        r = AccountRequest.objects.create(
+            name=name, email=email, phone=phone, role="teacher",
+            course=(request.data.get("course") or "").strip()[:120],
+            note=(request.data.get("note") or "").strip()[:500],
+        )
+        notify_admins(
+            "request",
+            "New teacher application from %s (%s). Approve it from Admin → Requests "
+            "and set a password there." % (name, email),
+        )
+        return Response({"ok": True, "id": "RQ-%d" % r.id, "status": "pending"}, status=201)
 
 
 class FamilySignupView(APIView):
     """Instant self/parent registration. Creates logins immediately (no approval)."""
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "signup"
 
     def post(self, request):
         kind = request.data.get("kind", "self")
@@ -207,6 +213,8 @@ class FamilySignupView(APIView):
 class AddChildView(APIView):
     """Logged-in parent adds one child sub-account + admission."""
     permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "child_add"
 
     def post(self, request):
         if request.user.role != "parent":
@@ -239,6 +247,8 @@ class AddChildView(APIView):
 
 class LoginView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "login"
 
     def post(self, request):
         raw = (request.data.get("email") or "").strip()

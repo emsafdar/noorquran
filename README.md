@@ -83,13 +83,20 @@ No Docker, servers or containers are involved — these are managed services.
 | `BREVO_SENDER_NAME` | Optional display name, default `Noor-E-Quran` |
 
 The frontend `https://noorquran-frontend.safdar-isl08.workers.dev` is built into
-`settings.py`. On Vercel, `https://*.safdar-isl08.workers.dev` and
-`https://*.pages.dev` are also always allowed, so GitHub-connected Cloudflare
-deployments work without changing this variable. Set `CORS_ALLOWED_ORIGINS`
-only if you add another frontend origin; the built-in origins are always kept.
+`settings.py`. On Vercel, `https://[a-z0-9-]+.safdar-isl08.workers.dev` and
+`https://[a-z0-9-]+.pages.dev` are also allowed for Cloudflare preview
+deployments. Set `CORS_ALLOWED_ORIGINS` only if you add another frontend
+origin; the built-in origins are always kept.
+
+`CSRF_TRUSTED_ORIGINS` is deliberately exact (frontend, backend, preview and
+anything you add in the equally named env var). Wildcards are **not** used:
+CSRF protects session/admin forms, and token-authenticated API calls do not need
+it. Add extra exact origins with `CSRF_TRUSTED_ORIGINS` if you add a domain.
 
 4. **Deploy.** `build.py` applies migrations to the hosted database during the
-   build. Static admin files are collected by Vercel automatically.
+   build. A Postgres advisory lock serialises overlapping builds, so two
+   deployments cannot run migrations at the same time. Static admin files are
+   collected by Vercel automatically.
 
 ### 2.4 Finish setup
 
@@ -101,7 +108,8 @@ vercel env pull          # writes .env.local (git-ignored)
 python manage.py createsuperuser
 ```
 
-Anonymous signup was removed; only the admin creates other accounts.
+Anonymous signup was removed; logins are created by the admin. Teachers submit
+an application which the admin approves from Admin → Requests.
 
 Set your frontend config to the Vercel URL:
 
@@ -143,8 +151,13 @@ allow 5 verification attempts, and are rate-limited per account and per IP.
   `vercel.json`.
 - A connection can stay open up to the function `maxDuration` (300s here). Add
   reconnect logic in the frontend and re-fetch room state on reconnect.
-- `REDIS_URL` is what makes messages cross Function instances. Roster presence
-  is kept per instance, so treat it as best-effort.
+- Classroom and notification sockets require the API token as a WebSocket
+  **subprotocol** (`nq-<40 hex chars>`), never in the URL. A room ID alone is
+  not enough: the server checks the token user against the lesson's
+  teacher/student/parent/admin list and the lesson's open time window.
+- `REDIS_URL` makes messages cross Function instances **and** makes DRF
+  throttles shared across instances (Django's cache uses the same Redis).
+  Roster presence is kept per instance, so treat it as best-effort.
 - On Pro/Enterprise you can raise `maxDuration` in `vercel.json` (up to 800s,
   or 1800s in the beta).
 
@@ -165,8 +178,44 @@ small loader such as `python-dotenv`. Never commit `.env.local`.
    has been removed.
 2. In `/admin/`, fill in Site settings, Courses, Packages, FAQs, Slots, News,
    Legal pages.
-3. Create teacher logins and assign courses.
-4. Register students/parents.
+3. Approve teacher applications from **Admin → Requests**. Approve with an
+   explicit temporary password (the response shows it once so you can share it
+   securely); only then is a teacher login created.
+4. Register students/parents. Admissions and progress are visible only to the
+   account owner, their teacher and admins — a phone number or student ID alone
+   does not unlock records.
+
+---
+
+## Tests
+
+```bash
+python manage.py test academy -v 2
+```
+
+The suite covers teacher-application approval, lesson edit/delete ownership and
+open-class locking, admission/progress privacy, manual cash payments, and
+WebSocket authentication/membership. It uses SQLite in memory; no services are
+needed. Run it before pushing to GitHub.
+
+---
+
+## Database backup (hosted Postgres)
+
+Backups are your responsibility on a managed database. Keep at least daily
+backups for 30 days on the provider, and take a manual dump before upgrades:
+
+```bash
+# Dump (use the DATABASE_URL from Vercel)
+pg_dump "$DATABASE_URL" -Fc -f noorquran-$(date +%Y%m%d).dump
+
+# Restore into a *new* empty database
+pg_restore --clean --if-exists -d "$DATABASE_URL" noorquran-YYYYMMDD.dump
+```
+
+Verify a restore quarterly by pointing a staging deployment at the restored
+database and running `python manage.py check`. Never store dumps where the
+frontend or a public bucket can read them; they contain student data.
 
 ---
 
@@ -177,13 +226,13 @@ Base URL: `/api/`. Login returns a token — send it as
 
 | Old RPC            | New endpoint                                  |
 |--------------------|-----------------------------------------------|
-| teacherSignup (instant teacher login) | POST /api/auth/teacher-signup/ |
+| applyTeacher (application only, no login until approved) | POST /api/auth/teacher-apply/ |
 | familySignup (self → `{students:[{id,course}]}`) | POST /api/auth/family-signup/ |
 | addChild → `{student:{id,name,course}}` | POST /api/auth/add-child/ |
 | login (email OR Student ID + password) | POST /api/auth/login/ |
 | logout / me        | POST /api/auth/logout/, GET /api/auth/me/     |
 | changePassword / updateProfile | POST /api/auth/change-password/, /api/auth/update-profile/ |
-| requestReset / confirmReset | POST /api/auth/request-reset/ (returns `demoCode`; also printed to console — wire SMS/WhatsApp here), POST /api/auth/confirm-reset/ `{email,code,newPassword}` → `{token,user}` |
+| requestReset / confirmReset | POST `/api/auth/request-reset/` `{email}` → `{ok:true}` (code emailed via Brevo), POST `/api/auth/confirm-reset/` `{email,code,newPassword}` → `{token,user}` |
 | setupNeeded        | GET /api/auth/setup-needed/                   |
 | getContent (settings nested + all lists + kpis) | GET /api/content/ |
 | saveSettings (nested `{contact,fees,trial,hero,site,kpis}`) | PUT /api/settings/ (admin) |

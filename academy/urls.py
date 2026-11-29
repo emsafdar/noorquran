@@ -33,7 +33,7 @@ urlpatterns = [
     # --- auth ---
     path("auth/family-signup/", views_auth.FamilySignupView.as_view()),
     path("auth/add-child/", views_auth.AddChildView.as_view()),
-    path("auth/teacher-signup/", views_auth.TeacherSignupView.as_view()),
+    path("auth/teacher-apply/", views_auth.TeacherApplyView.as_view()),
     path("auth/login/", views_auth.LoginView.as_view()),
     path("auth/logout/", views_auth.LogoutView.as_view()),
     path("auth/me/", views_auth.MeView.as_view()),

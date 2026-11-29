@@ -6,6 +6,7 @@ from django.db.models import F, Q
 from django.utils import timezone
 from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
@@ -612,7 +613,7 @@ class AdmissionViewSet(viewsets.ModelViewSet):
 
     def get_permissions(self):
         if self.action in ("mine", "progress_value"):
-            return [AllowAny()]
+            return [IsAuthenticated()]
         if self.action in ("list", "retrieve"):
             return [IsTeacherOrAdmin()]
         return [IsAdmin()]
@@ -651,18 +652,12 @@ class AdmissionViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"])
     def mine(self, request):
-        token_user = request.user if request.user.is_authenticated else None
-        out = []
-        if token_user:
-            qs = Admission.objects.filter(
-                Q(user=token_user) | Q(parent=token_user) |
-                Q(email=token_user.email)).order_by("-created_at")[:20]
-            out = AdmissionSerializer(qs, many=True).data
-            return Response({"ok": True, "regs": out})
-        phone = (request.query_params.get("phone") or "")[:30]
-        if not phone:
-            return Response({"error": "missing_phone"}, status=400)
-        qs = Admission.objects.filter(phone=phone).order_by("-created_at")[:20]
+        # Admission records contain student identities and contact details;
+        # a phone number alone is not an authorization factor.
+        u = request.user
+        qs = Admission.objects.filter(
+            Q(user=u) | Q(parent=u) | Q(email=u.email)
+        ).order_by("-created_at")[:20]
         return Response({"ok": True, "regs": AdmissionSerializer(qs, many=True).data})
 
     @action(detail=False, methods=["post"], permission_classes=[IsAdmin])
@@ -721,6 +716,14 @@ class AdmissionViewSet(viewsets.ModelViewSet):
         adm = reg_owner(code)
         if not adm:
             return Response({"ok": True, "progress": None})
+        u = request.user
+        staff = u.role == "admin" or u.is_staff
+        teacher = u.role == "teacher" and (
+            adm.teacher == u.name or
+            Lesson.objects.filter(teacher=u, student_code=adm.code).exists()
+        )
+        if not (staff or teacher or owns_reg(u, adm.code)):
+            return Response({"error": "forbidden"}, status=403)
         return Response({"ok": True, "progress": {
             "sabaq": adm.sabaq, "sabqi": adm.sabqi, "manzil": adm.manzil,
             "attendance": adm.attendance, "note": adm.notes}})
@@ -891,7 +894,9 @@ class AccountRequestViewSet(viewsets.ModelViewSet):
             return Response({"error": "bad_email"}, status=400)
         if User.objects.filter(email__iexact=email).exists():
             return Response({"error": "email_taken"}, status=400)
-        pw = (request.data.get("password") or secrets.token_hex(4))[:200]
+        # The admin sets the initial password. It is returned once in this
+        # response (never stored in plaintext) so it can be shared securely.
+        pw = (request.data.get("password") or "")[:200]
         if len(pw) < 6:
             return Response({"error": "weak_password"}, status=400)
         user = User.objects.create_user(email=email, password=pw, name=r.name,
@@ -915,17 +920,43 @@ class AccountRequestViewSet(viewsets.ModelViewSet):
         r.decided_at = timezone.now()
         r.login_email = email
         r.save()
-        return Response({"ok": True, "request": AccountRequestSerializer(r).data})
+        return Response({"ok": True, "request": AccountRequestSerializer(r).data,
+                         "temporary_password": pw})
 
 
 # ---------------------------------------------------------------- lessons & classroom
+
+def lesson_editable(lesson):
+    """No edits/deletes once a class has opened (or finished)."""
+    if lesson.status not in ("scheduled", "requested"):
+        return False
+    if not lesson.starts_at:
+        return True
+    now = timezone.now()
+    return not (now >= lesson.starts_at - timedelta(minutes=10) and
+                now <= lesson.starts_at + timedelta(minutes=lesson.duration_min + 30))
+
 
 class LessonViewSet(viewsets.ModelViewSet):
     queryset = Lesson.objects.all().order_by("-starts_at")
     serializer_class = LessonSerializer
 
     def get_permissions(self):
+        if self.action in ("update", "partial_update", "destroy"):
+            return [IsTeacherOrAdmin()]
         return [IsAuthenticated()]
+
+    def get_object(self):
+        lesson = super().get_object()
+        if self.action in ("update", "partial_update", "destroy"):
+            me = self.request.user
+            owns = (me.role == "admin" or me.is_staff or
+                    lesson.teacher_id == me.id or lesson.teacher_name == me.name)
+            if not owns:
+                raise PermissionDenied("Only the assigned teacher or an admin can change a class.")
+            if not lesson_editable(lesson):
+                raise serializers.ValidationError("lesson_open")
+        return lesson
 
     def get_queryset(self):
         qs = super().get_queryset()

@@ -122,6 +122,20 @@ if REDIS_URL:
 else:
     CHANNEL_LAYERS = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}
 
+# DRF throttles use the default cache. With Redis it is shared by every
+# function instance; without it (local dev) LocMemCache is sufficient.
+if REDIS_URL:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": REDIS_URL,
+        }
+    }
+else:
+    CACHES = {
+        "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}
+    }
+
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework.authentication.TokenAuthentication",
@@ -133,6 +147,10 @@ REST_FRAMEWORK = {
         "review": "5/hour",
         "reset_request": "5/hour",
         "reset_confirm": "10/hour",
+        "teacher_apply": "3/hour",
+        "signup": "5/hour",
+        "login": "10/hour",
+        "child_add": "10/hour",
     },
 }
 
@@ -171,13 +189,17 @@ if ON_VERCEL:
 CORS_ALLOWED_ORIGIN_REGEXES = _regexes
 
 CORS_ALLOW_ALL_ORIGINS = False
-CSRF_TRUSTED_ORIGINS = list(CORS_ALLOWED_ORIGINS) + [
-    "https://*.pages.dev",
-    "https://*.safdar-isl08.workers.dev",
-    "https://*.vercel.app",
-    BACKEND_ORIGIN,
-    PREVIEW_ORIGIN,
-]
+
+# CSRF only applies to cookie/session auth (the Django admin). Token-authenticated
+# API calls do not need it, so wildcards are deliberately NOT used here: any
+# other Vercel/Cloudflare app must not be able to submit an admin form.
+# Extra exact origins can be added with CSRF_TRUSTED_ORIGINS in the environment.
+_csrf_extra = [o.strip().rstrip("/") for o in
+               os.environ.get("CSRF_TRUSTED_ORIGINS", "").split(",") if o.strip()]
+CSRF_TRUSTED_ORIGINS = []
+for _origin in (FRONTEND_ORIGIN, BACKEND_ORIGIN, PREVIEW_ORIGIN) + tuple(_cors) + tuple(_csrf_extra):
+    if _origin not in CSRF_TRUSTED_ORIGINS:
+        CSRF_TRUSTED_ORIGINS.append(_origin)
 
 # HTTPS is terminated by Vercel. Trust its forwarded protocol header so
 # Django does not redirect HTTPS requests back to HTTP.

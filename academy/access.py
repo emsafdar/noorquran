@@ -1,0 +1,85 @@
+"""Shared authorization rules for joining a live classroom.
+
+A room id is not a credential. Access is granted only to the lesson's teacher,
+its student/parent, or an admin, and only while the lesson is open.
+"""
+from datetime import timedelta
+
+from django.db.models import Q
+from django.utils import timezone
+
+from .models import Admission, Lesson
+
+
+def norm_room(value):
+    value = str(value or "")
+    return value[6:] if value.startswith("class:") else value
+
+
+def lesson_for_room(room):
+    """Find the lesson a WebSocket room id refers to (inside its open window)."""
+    room = str(room or "")[:64]
+    if not room:
+        return None
+    wanted = norm_room(room)
+    now = timezone.now()
+    for lesson in Lesson.objects.filter(
+        status__in=("scheduled", "requested", "live")
+    ).order_by("-starts_at")[:300]:
+        if not lesson.starts_at:
+            continue
+        if not (now >= lesson.starts_at - timedelta(minutes=30) and
+                now <= lesson.starts_at + timedelta(minutes=lesson.duration_min + 30)):
+            continue
+        candidates = {norm_room(lesson.room), lesson.student_code, "class-%d" % lesson.id}
+        if lesson.room and lesson.room.isdigit():
+            candidates.update({lesson.room, "class-%s" % lesson.room})
+        candidates.update(
+            str(s.get("studentId") or "") for s in (lesson.roster or [])
+            if isinstance(s, dict)
+        )
+        candidates.discard("")
+        if wanted in candidates or room in candidates:
+            return lesson
+    return None
+
+
+def user_can_join_lesson(user, lesson):
+    """Token-derived user check. Never trust a client-supplied role or name."""
+    if not user or not user.is_authenticated or not user.is_active:
+        return False
+    if user.role == "admin" or user.is_staff:
+        return True
+    if user.role == "teacher":
+        name = user.name
+        try:
+            name = user.profile.display_name() or name
+        except Exception:
+            pass
+        return lesson.teacher_id == user.id or lesson.teacher_name == name
+    codes = set(Admission.objects.filter(
+        Q(user=user) | Q(parent=user) | Q(email=user.email)
+    ).values_list("code", flat=True))
+    if lesson.student_uid == user.id:
+        return True
+    if lesson.student_code and lesson.student_code in codes:
+        return True
+    for entry in (lesson.roster or []):
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("studentUid") or "") in ("u-%d" % user.id, str(user.id)):
+            return True
+        if entry.get("studentId") and entry["studentId"] in codes:
+            return True
+    return False
+
+
+def role_for_room(user):
+    """Role we put on the wire, derived from the token rather than the client."""
+    if user.role == "admin" or user.is_staff:
+        return "admin"
+    if user.role == "teacher":
+        return "teacher"
+    if user.role in ("parent", "student"):
+        return "student"
+    return "observer"
