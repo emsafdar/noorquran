@@ -277,6 +277,69 @@ class StudentOnboardingTests(TestCase):
         self.assertEqual(lesson.status, "scheduled")
 
 
+class SignupPackageFlowTests(TestCase):
+    def setUp(self):
+        self.course = Course.objects.create(name="Noorani Qaida", slug="qaida", fee=20)
+        self.pkg = Package.objects.create(name="Starter", slug="starter", price=30, duration_min=30, course=self.course)
+        self.teacher = make_user("t@example.com","teacher","Teacher One")
+        TeacherProfile.objects.create(user=self.teacher, active=True)
+        self.pkg.slots.create(teacher=self.teacher, teacher_name=self.teacher.name, label="Mon", weekday=0, start_time="17:00", duration_min=30, active=True, order=0)
+
+    def test_fixed_package_signup_creates_voucher_and_teacher_notified(self):
+        c=APIClient()
+        res=c.post("/api/auth/family-signup/", {"kind":"self","name":"Kid","email":"kid@example.com","password":"secret12","course":self.course.name,"package":self.pkg.slug}, format="json")
+        self.assertEqual(res.status_code, 200)
+        st=res.json()["students"][0]
+        self.assertTrue(st["invoiceRef"])
+        inv=Invoice.objects.get(ref=st["invoiceRef"])
+        self.assertEqual(inv.status, "unpaid")
+        self.assertTrue(Notification.objects.filter(user=self.teacher, kind="fee_wait").exists())
+        adm=Admission.objects.get(code=st["id"])
+        self.assertEqual(adm.package_mode, "fixed")
+        self.assertTrue(ClassRequest.objects.filter(admission=adm, package_mode="fixed").exists())
+
+    def test_custom_package_signup_requires_slots_and_no_voucher(self):
+        c=APIClient()
+        bad=c.post("/api/auth/family-signup/", {"kind":"self","name":"Kid2","email":"kid2@example.com","password":"secret12","course":self.course.name,"customPackage":True,"customSlots":[{"label":"Mon 5pm"}]}, format="json")
+        self.assertEqual(bad.status_code, 400)
+        ok=c.post("/api/auth/family-signup/", {"kind":"self","name":"Kid3","email":"kid3@example.com","password":"secret12","course":self.course.name,"customPackage":True,"customSlots":[{"label":"Mon 5pm"},{"label":"Wed 5pm"},{"label":"Fri 5pm"}], "durationMin":45}, format="json")
+        self.assertEqual(ok.status_code, 200)
+        st=ok.json()["students"][0]
+        self.assertFalse(st["invoiceRef"])
+        adm=Admission.objects.get(code=st["id"])
+        self.assertEqual(adm.package_mode, "custom")
+        self.assertEqual(len(adm.custom_slots), 3)
+        cr=ClassRequest.objects.get(admission=adm)
+        self.assertEqual(cr.package_mode, "custom")
+        self.assertEqual(Invoice.objects.filter(student_code=adm.code).count(), 0)
+
+
+class PaymentJoinGateTests(TestCase):
+    def setUp(self):
+        self.admin = make_user("admin@example.com","admin","Admin", is_staff=True)
+        self.teacher = make_user("t@example.com","teacher","Teacher")
+        self.parent = make_user("p@example.com","parent","Parent")
+        self.student = make_user("s@example.com","student","Student", parent=self.parent)
+        self.adm = Admission.objects.create(user=self.student, parent=self.parent, code="NQ-PAY01", course="Qaida")
+        self.lesson = Lesson.objects.create(title="Qaida", course="Qaida", teacher=self.teacher, teacher_name=self.teacher.name,
+            student_code=self.adm.code, student_uid=self.student.id, room="class-temp", starts_at=timezone.now()+timedelta(minutes=5), duration_min=30, status="scheduled")
+        self.lesson.room = "class-%d" % self.lesson.id
+        self.lesson.save()
+
+    def test_student_mark_attendance_blocked_when_unpaid(self):
+        Invoice.objects.create(student=self.student, student_code=self.adm.code, student_uid=self.student.id, title="Fee", amount=30, due_ts=0, status="unpaid")
+        c=APIClient(); c.force_authenticate(self.student)
+        res=c.post("/api/lessons/mark_attendance/", {"room": self.lesson.room, "role":"student"}, format="json")
+        self.assertEqual(res.status_code, 402)
+        self.assertEqual(res.json()["error"], "payment_required")
+
+    def test_student_mark_attendance_allowed_after_paid(self):
+        Invoice.objects.create(student=self.student, student_code=self.adm.code, student_uid=self.student.id, title="Fee", amount=30, due_ts=0, status="paid")
+        c=APIClient(); c.force_authenticate(self.student)
+        res=c.post("/api/lessons/mark_attendance/", {"room": self.lesson.room, "role":"student"}, format="json")
+        self.assertEqual(res.status_code, 200)
+
+
 class ClassRequestFlowTests(TestCase):
     def setUp(self):
         self.admin = make_user("admin@example.com", "admin", "Admin", is_staff=True)

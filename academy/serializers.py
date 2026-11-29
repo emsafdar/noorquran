@@ -21,6 +21,7 @@ from .models import (
     NewsItem,
     Notification,
     Package,
+    PackageSlot,
     Page,
     Payroll,
     Quiz,
@@ -137,13 +138,34 @@ class CourseSerializer(serializers.ModelSerializer):
         return data
 
 
+class PackageSlotSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PackageSlot
+        fields = ["id", "teacher", "teacher_name", "label", "weekday", "start_time",
+                  "duration_min", "active", "order"]
+
+    def to_representation(self, obj):
+        return {
+            "id": "PS-%d" % obj.id,
+            "teacherUid": uid_of_id(obj.teacher_id),
+            "teacherName": obj.teacher_name or (obj.teacher.name if obj.teacher_id else ""),
+            "label": obj.label or "",
+            "weekday": obj.weekday,
+            "startTime": obj.start_time or "",
+            "durationMin": obj.duration_min or 0,
+            "active": bool(obj.active),
+            "order": obj.order or 0,
+        }
+
+
 class PackageSerializer(serializers.ModelSerializer):
     slug = serializers.SlugField(required=False, allow_blank=True)
+    slots = PackageSlotSerializer(many=True, read_only=True)
 
     class Meta:
         model = Package
-        fields = ["slug", "name", "price", "days", "class_len", "duration_min",
-                  "subjects", "reports", "support", "popular", "active"]
+        fields = ["slug", "name", "course", "price", "days", "class_len", "duration_min",
+                  "subjects", "reports", "support", "popular", "active", "slots"]
 
     def to_internal_value(self, data):
         data = dict(data)
@@ -151,13 +173,19 @@ class PackageSerializer(serializers.ModelSerializer):
             data["class_len"] = data.pop("classLen")
         if "durationMin" in data:
             data["duration_min"] = data.pop("durationMin")
+        course = data.get("course")
+        if isinstance(course, str):
+            data["course"] = course.strip()
         return super().to_internal_value(data)
 
     def to_representation(self, obj):
         data = super().to_representation(obj)
         data["id"] = obj.slug
+        data["courseId"] = obj.course.slug if obj.course_id else ""
+        data["courseName"] = obj.course.name if obj.course_id else ""
         data["classLen"] = data.pop("class_len")
         data["durationMin"] = data.pop("duration_min")
+        data["slots"] = PackageSlotSerializer(obj.slots.all().order_by("order", "id"), many=True).data
         return data
 
 
@@ -358,6 +386,7 @@ class AdmissionSerializer(serializers.ModelSerializer):
                   "gender", "paid", "sabaq", "sabqi", "manzil", "attendance", "notes"]
 
     def to_representation(self, obj):
+        snap = obj.package_snapshot if isinstance(obj.package_snapshot, dict) else {}
         return {
             "id": obj.code,
             "studentId": obj.code,
@@ -369,8 +398,11 @@ class AdmissionSerializer(serializers.ModelSerializer):
             "gender": obj.gender,
             "course": obj.course,
             "package": obj.package.slug if obj.package_id else "",
-            "packageName": obj.package.name if obj.package_id else "",
-            "durationMin": obj.package.duration_min if obj.package_id else 30,
+            "packageName": obj.package.name if obj.package_id else (snap.get("name") or ""),
+            "packageMode": obj.package_mode or "",
+            "packageSnapshot": snap,
+            "customSlots": obj.custom_slots if isinstance(obj.custom_slots, list) else [],
+            "durationMin": obj.package.duration_min if obj.package_id else int(snap.get("durationMin") or 30),
             "teacher": obj.teacher,
             "slot": obj.slot,
             "paid": obj.paid,
@@ -478,13 +510,17 @@ class ClassRequestSerializer(serializers.ModelSerializer):
                 row["myInterest"] = any(i.teacher_id == user.id for i in interests)
             slots.append(row)
         selected = "S-%d" % obj.selected_slot_id if obj.selected_slot_id else ""
+        snap = obj.package_snapshot if isinstance(obj.package_snapshot, dict) else {}
         out = {
             "id": "CR-%d" % obj.id,
             "studentId": obj.admission.code,
             "studentName": obj.admission.user.name,
             "course": obj.course,
             "package": obj.package.slug if obj.package_id else "",
-            "packageName": obj.package.name if obj.package_id else "",
+            "packageName": obj.package.name if obj.package_id else (snap.get("name") or ""),
+            "packageMode": obj.package_mode or "",
+            "packageSnapshot": snap,
+            "timetable": obj.timetable if isinstance(obj.timetable, list) else [],
             "durationMin": obj.duration_min,
             "preference": obj.preference,
             "preferredTeacher": obj.preferred_teacher,
@@ -658,6 +694,8 @@ class InvoiceSerializer(serializers.ModelSerializer):
             "method": obj.method or "",
             "discountPct": obj.discount_pct or 0,
             "familyKids": obj.family_kids or 0,
+            "package": obj.package.slug if obj.package_id else "",
+            "packageName": obj.package.name if obj.package_id else "",
         }
 
 

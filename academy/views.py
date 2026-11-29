@@ -31,6 +31,7 @@ from .models import (
     NewsItem,
     Notification,
     Package,
+    PackageSlot,
     Page,
     Payroll,
     Quiz,
@@ -61,6 +62,7 @@ from .serializers import (
     NewsSerializer,
     NotificationSerializer,
     PackageSerializer,
+    PackageSlotSerializer,
     PageSerializer,
     PayrollSerializer,
     QuizPublicSerializer,
@@ -215,14 +217,28 @@ def reserve_teacher(course_name, start_ms, dur_min):
     return best
 
 
-def resolve_package(value):
-    """Accept a package slug, id or display name."""
+def resolve_package(value, course=None):
+    """Accept a package slug, id or display name, optionally scoped to a course."""
     raw = str(value or "").strip()
     if not raw:
         return None
     qs = Package.objects.filter(Q(slug=raw) | Q(name__iexact=raw))
     if raw.isdigit():
         qs = qs | Package.objects.filter(pk=int(raw))
+    if course is not None:
+        course_obj = course if hasattr(course, "pk") else None
+        course_name = (course.name if hasattr(course, "name") else str(course or "")).strip()
+        course_slug = (course.slug if hasattr(course, "slug") else course_name).strip()
+        cq = Q(course__isnull=True)
+        if course_obj and getattr(course_obj, "pk", None):
+            cq = cq | Q(course=course_obj)
+        if course_name:
+            cq = cq | Q(course__name__iexact=course_name)
+        if course_slug:
+            cq = cq | Q(course__slug=course_slug)
+        found = qs.filter(cq).first()
+        if found:
+            return found
     return qs.first()
 
 
@@ -233,15 +249,128 @@ def clamp_minutes(value, default=30):
         return default
 
 
+def package_snapshot(pkg):
+    if not pkg:
+        return {}
+    course = pkg.course
+    slots = []
+    for s in pkg.slots.filter(active=True).select_related("teacher").order_by("order", "id"):
+        slots.append({
+            "id": "PS-%d" % s.id,
+            "label": s.label or "",
+            "weekday": s.weekday,
+            "startTime": s.start_time or "",
+            "durationMin": s.duration_min or pkg.duration_min or 30,
+            "teacherUid": uid_of_id(s.teacher_id),
+            "teacherName": s.teacher_name or (s.teacher.name if s.teacher_id else ""),
+        })
+    return {
+        "id": pkg.slug, "name": pkg.name, "price": pkg.price,
+        "courseId": course.slug if course else "", "courseName": course.name if course else "",
+        "days": pkg.days or "", "classLen": pkg.class_len or "",
+        "durationMin": pkg.duration_min or 30, "subjects": pkg.subjects or "",
+        "reports": pkg.reports or "", "support": pkg.support or "", "slots": slots,
+    }
+
+
+def normalize_custom_slots(raw, default_duration=30):
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for i, item in enumerate(raw[:7]):
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or item.get("slot") or "").strip()[:120]
+        start_time = str(item.get("startTime") or item.get("time") or "").strip()[:16]
+        weekday = item.get("weekday")
+        try:
+            weekday = int(weekday) if weekday is not None and str(weekday) != "" else None
+        except (TypeError, ValueError):
+            weekday = None
+        if weekday is not None and not (0 <= weekday <= 6):
+            weekday = None
+        dur = clamp_minutes(item.get("durationMin") or item.get("durMin") or default_duration, default_duration)
+        if not (label or start_time or weekday is not None):
+            continue
+        out.append({"id": "CS-%d" % (i + 1), "label": label, "weekday": weekday,
+                    "startTime": start_time, "durationMin": dur})
+    return out
+
+
+def fixed_package_slots(pkg):
+    slots = []
+    for s in PackageSlot.objects.filter(package=pkg, active=True).select_related("teacher").order_by("order", "id"):
+        slots.append({
+            "id": "PS-%d" % s.id, "label": s.label or "", "weekday": s.weekday,
+            "startTime": s.start_time or "", "durationMin": s.duration_min or pkg.duration_min or 30,
+            "teacherUid": uid_of_id(s.teacher_id),
+            "teacherName": s.teacher_name or (s.teacher.name if s.teacher_id else ""),
+            "teacherId": s.teacher_id, "teacher": s.teacher,
+        })
+    return slots
+
+
+def create_package_invoice(adm, pkg, by_name="System", note_extra=""):
+    if not adm or not pkg:
+        return None
+    title = ("%s - %s" % (pkg.name, adm.course or "Course"))[:120]
+    note = "Package: %s. %s %s. %s" % (pkg.name, pkg.days or "", pkg.class_len or "", pkg.reports or "")
+    if note_extra:
+        note = (note + " " + str(note_extra)).strip()
+    inv = Invoice.objects.create(
+        student=adm.user, student_code=adm.code, student_uid=adm.user_id,
+        title=title, amount=max(0, int(pkg.price or 0)),
+        due_ts=ms_now() + 7 * 86400000, status="unpaid",
+        note=note[:300], package=pkg, by=(by_name or "System")[:80])
+    try:
+        s = SiteSettings.load()
+        pct = max(0, min(90, int(s.family_discount_pct or 0)))
+        min_kids = max(2, min(20, int(s.family_discount_min_kids or 3)))
+        if adm.parent and pct > 0:
+            kids = User.objects.filter(parent=adm.parent, role="student").count()
+            if kids >= min_kids:
+                inv.discount_pct = pct
+                inv.family_kids = kids
+                inv.amount = max(0, inv.amount - ((inv.amount * pct) // 100))
+                inv.note = ("%s (Family discount %d%% for %d kids)" % (inv.note, pct, kids))[:300]
+        inv.save()
+    except Exception:
+        pass
+    return inv
+
+
+def notify_teacher_waiting_fee(adm, teacher, inv):
+    if not teacher or not adm:
+        return
+    name = adm.user.name if adm.user_id else adm.code
+    notify(teacher, "fee_wait",
+           "New student %s (%s, %s) selected a package. Fee voucher %s ($%s) is waiting for payment."
+           % (name, adm.code, adm.course or "course", inv.ref if inv else "invoice", inv.amount if inv else 0))
+
+
+def student_has_unpaid_invoice(student_uid=None, student_code=""):
+    qs = Invoice.objects.filter(status__in=("unpaid", "pending_cash"))
+    if student_uid:
+        return qs.filter(Q(student_id=student_uid) | Q(student_uid=student_uid)).exists()
+    if student_code:
+        return qs.filter(student_code=student_code).exists()
+    return False
+
+
 def duration_from_request(d, adm=None, default=30):
     """Explicit override wins; otherwise inherit the selected package length."""
     raw = d.get("durMin") or d.get("durationMin")
     if raw not in (None, ""):
         return clamp_minutes(raw, default)
-    pkg = resolve_package(d.get("packageId") or d.get("package"))
+    pkg = resolve_package(d.get("packageId") or d.get("package"), getattr(adm, "course", None))
     if not pkg and adm:
         pkg = getattr(adm, "package", None)
-    return clamp_minutes(pkg.duration_min if pkg else default, default)
+    if pkg:
+        return clamp_minutes(pkg.duration_min, default)
+    snap = getattr(adm, "package_snapshot", None) if adm else None
+    if isinstance(snap, dict) and snap.get("durationMin"):
+        return clamp_minutes(snap.get("durationMin"), default)
+    return clamp_minutes(default, default)
 
 
 def active_teachers_for_course(course_name):
@@ -366,12 +495,72 @@ class CourseViewSet(PublicReadMixin, viewsets.ModelViewSet):
 
 
 class PackageViewSet(PublicReadMixin, viewsets.ModelViewSet):
-    queryset = Package.objects.all().order_by("id")
+    queryset = Package.objects.prefetch_related("slots", "slots__teacher", "course").all().order_by("id")
     serializer_class = PackageSerializer
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        course = self.request.query_params.get("course") or self.request.query_params.get("courseId")
+        if course:
+            c = str(course).strip()
+            qs = qs.filter(Q(course__slug=c) | Q(course__name__iexact=c) | Q(course__isnull=True))
+        return qs
+
+    def _resolve_course(self, data):
+        raw = data.get("course") or data.get("courseId") or data.get("course_id") or ""
+        if isinstance(raw, dict):
+            raw = raw.get("slug") or raw.get("id") or raw.get("name") or ""
+        raw = str(raw).strip()
+        if not raw:
+            return None
+        return Course.objects.filter(Q(slug=raw) | Q(name__iexact=raw)).first()
+
+    def _save_slots(self, pkg, slots):
+        if not isinstance(slots, list):
+            return
+        pkg.slots.all().delete()
+        for i, raw in enumerate(slots[:40]):
+            if not isinstance(raw, dict):
+                continue
+            label = str(raw.get("label") or "").strip()[:120]
+            start_time = str(raw.get("startTime") or raw.get("time") or "").strip()[:16]
+            try:
+                weekday = int(raw.get("weekday") or 0)
+            except (TypeError, ValueError):
+                weekday = 0
+            weekday = max(0, min(6, weekday))
+            try:
+                dur = int(raw.get("durationMin") or raw.get("durMin") or 0)
+            except (TypeError, ValueError):
+                dur = 0
+            dur = max(0, min(180, dur))
+            teacher = resolve_teacher(raw.get("teacherName") or raw.get("teacher") or raw.get("teacherUid"))
+            if not teacher and raw.get("teacherUid"):
+                teacher = resolve_teacher(raw.get("teacherUid"))
+            PackageSlot.objects.create(
+                package=pkg, teacher=teacher,
+                teacher_name=teacher.name if teacher else str(raw.get("teacherName") or "")[:80],
+                label=label, weekday=weekday, start_time=start_time,
+                duration_min=dur, active=bool(raw.get("active", True)),
+                order=int(raw.get("order") or i))
 
     def perform_create(self, serializer):
         slug = str(self.request.data.get("id") or "").strip()[:40]
-        serializer.save(slug=slug or None)
+        course = self._resolve_course(self.request.data)
+        pkg = serializer.save(slug=slug or None, course=course)
+        self._save_slots(pkg, self.request.data.get("slots"))
+
+    def perform_update(self, serializer):
+        slug = str(self.request.data.get("id") or "").strip()[:40]
+        course = self._resolve_course(self.request.data)
+        kwargs = {}
+        if slug and slug != serializer.instance.slug:
+            kwargs["slug"] = slug
+        if course is not None or "course" in self.request.data or "courseId" in self.request.data:
+            kwargs["course"] = course
+        pkg = serializer.save(**kwargs)
+        if "slots" in self.request.data:
+            self._save_slots(pkg, self.request.data.get("slots"))
 
 
 class ReviewViewSet(PublicReadMixin, viewsets.ModelViewSet):
@@ -1148,16 +1337,18 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             if not adm:
                 return Response({"error": "no_student"}, status=400)
             code = adm.code
-        if ClassRequest.objects.filter(
-                admission=adm, status__in=("open", "ready")).exists():
-            return Response({"error": "already_open"}, status=400)
+        existing_open = ClassRequest.objects.filter(
+                admission=adm, status__in=("open", "ready")).order_by("-created_at").first()
+        if existing_open:
+            return Response({"ok": True, "request": ClassRequestSerializer(existing_open, context={"request": request}).data, "existing": True})
 
         wanted_pkg = d.get("packageId") or d.get("package")
-        pkg = resolve_package(wanted_pkg) or adm.package
-        if wanted_pkg and not pkg:
+        custom = bool(d.get("customPackage")) or str(d.get("packageMode") or "").lower() == "custom"
+        pkg = None if custom else (resolve_package(wanted_pkg, adm.course) or adm.package)
+        if wanted_pkg and not custom and not pkg:
             return Response({"error": "bad_package"}, status=400)
-        course = str(d.get("course") or adm.course or "")[:60] or "Quran Class"
-        dur = clamp_minutes(pkg.duration_min if pkg else d.get("durMin"), 30)
+        course = str(d.get("course") or adm.course or (pkg.course.name if pkg and pkg.course_id else "") or "")[:60] or "Quran Class"
+        dur = clamp_minutes((pkg.duration_min if pkg else None) or d.get("durMin") or d.get("durationMin"), 30)
         pref = str(d.get("preference") or "any").lower()[:10]
         if pref not in ("any", "male", "female", "named"):
             pref = "any"
@@ -1168,6 +1359,82 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         raw_slots = d.get("slots") or []
         if not isinstance(raw_slots, list):
             raw_slots = [raw_slots]
+
+        # Custom package request: label/time preferences, admin arranges teacher; voucher after assignment.
+        if custom or (not pkg and raw_slots and isinstance(raw_slots[0], dict) and not raw_slots[0].get("startTs")):
+            custom_slots = normalize_custom_slots(raw_slots, dur)
+            if len(custom_slots) < 3:
+                return Response({"error": "custom_slots_required"}, status=400)
+            snap = {"id":"custom","name":"Custom package","price":0,"courseId":"","courseName":course,"durationMin":dur,"slots":custom_slots,"custom":True}
+            adm.package = None
+            adm.package_mode = "custom"
+            adm.package_snapshot = snap
+            adm.custom_slots = custom_slots
+            adm.course = course
+            adm.save(update_fields=["package","package_mode","package_snapshot","custom_slots","course"])
+            cr = ClassRequest.objects.create(
+                student=adm.user, admission=adm, course=course, package=None,
+                duration_min=dur, preference=pref, preferred_teacher=named,
+                note=str(d.get("note") or "")[:300], package_mode="custom",
+                package_snapshot=snap, timetable=custom_slots, status="open")
+            notify_admins("package_request", "Custom package request: %s (%s, %s) needs teacher arrangement." % (adm.user.name, adm.code, course))
+            notify_family(cr, "package_request", "Custom package submitted. Admin will arrange teacher availability; fee voucher will be generated after assignment.")
+            return Response({"ok": True, "request": ClassRequestSerializer(cr, context={"request": request}).data}, status=201)
+
+        # Fixed package: use configured timetable slots when present.
+        # If package has no timetable slots and caller provided timestamp slots, fall back to legacy availability flow below.
+        slots_src = list(pkg.slots.filter(active=True).select_related("teacher").order_by("order","id")) if pkg else []
+        has_ts_slots = any(isinstance(s, dict) and s.get("startTs") for s in raw_slots) or any(isinstance(s,(int,float,str)) and str(s).isdigit() for s in raw_slots)
+        if pkg and (slots_src or not has_ts_slots):
+            adm.package = pkg
+            adm.package_mode = "fixed"
+            adm.package_snapshot = package_snapshot(pkg)
+            adm.custom_slots = []
+            adm.course = course
+            adm.save(update_fields=["package","package_mode","package_snapshot","custom_slots","course"])
+            inv = Invoice.objects.filter(student=adm.user, student_code=adm.code, package=pkg, status__in=("unpaid","pending_cash","paid")).order_by("-created_at").first()
+            if not inv:
+                inv = create_package_invoice(adm, pkg, by_name=me.name)
+            cr = ClassRequest.objects.create(
+                student=adm.user, admission=adm, course=course, package=pkg,
+                duration_min=pkg.duration_min or dur, preference=pref, preferred_teacher=named,
+                note=str(d.get("note") or "Fixed package selected.")[:300], package_mode="fixed",
+                package_snapshot=adm.package_snapshot, timetable=adm.package_snapshot.get("slots",[]),
+                status="ready" if slots_src else "open")
+            first_slot_obj=None; first_lesson=None
+            for i,slt in enumerate(slots_src[:7]):
+                ts = int((timezone.now()+timedelta(days=1)).timestamp()*1000)+i*86400000
+                try:
+                    wd=int(slt.weekday); hh,mm=[int(x) for x in str(slt.start_time or "00:00").split(":")[:2]]
+                    n=timezone.now(); days_ahead=(wd-n.weekday())%7
+                    dt=(n+timedelta(days=days_ahead)).replace(hour=hh,minute=mm,second=0,microsecond=0)
+                    if dt<=n: dt+=timedelta(days=7)
+                    ts=int(dt.timestamp()*1000)
+                except Exception: pass
+                cslot = ClassSlot.objects.create(request=cr, start_ts=ts, duration_min=slt.duration_min or pkg.duration_min or dur, rank=i)
+                if slt.teacher_id:
+                    TeacherInterest.objects.get_or_create(slot=cslot, teacher=slt.teacher, defaults={"status":"accepted"})
+                if i==0:
+                    first_slot_obj=cslot
+                    if slt.teacher_id:
+                        lesson=Lesson.objects.create(lesson_type="individual", course=course, teacher=slt.teacher,
+                            teacher_name=slt.teacher_name or slt.teacher.name, student_code=adm.code, student_uid=adm.user_id,
+                            roster=[{"studentId":adm.code,"studentUid":uid_of(adm.user),"name":adm.user.name}],
+                            room="class-temp", seats=2, starts_at=from_ms(ts), duration_min=slt.duration_min or pkg.duration_min or dur,
+                            status="scheduled", note="Fixed package class. Payment required before join.")
+                        lesson.room="class-%d"%lesson.id; lesson.save(); first_lesson=lesson
+            if first_slot_obj:
+                cr.selected_slot=first_slot_obj; cr.student_notified=True
+            if first_lesson:
+                cr.status="scheduled"; cr.assigned_teacher=first_lesson.teacher; cr.lesson=first_lesson; cr.decided_at=timezone.now()
+                adm.teacher=first_lesson.teacher_name; adm.save(update_fields=["teacher"])
+            cr.save()
+            for t in {s.teacher for s in slots_src if s.teacher_id}:
+                notify(t, "fee_wait", "Student %s selected fixed package %s. Fee voucher %s ($%s) waiting for payment." % (adm.user.name, pkg.name, inv.ref, inv.amount))
+            notify_family(cr, "fee_voucher", "Fixed package %s selected. Fee voucher %s ($%s) generated. Pay fee to start class." % (pkg.name, inv.ref, inv.amount))
+            data = ClassRequestSerializer(cr, context={"request": request}).data
+            return Response({"ok": True, "request": data, "invoice": InvoiceSerializer(inv).data}, status=201)
+
         now = ms_now()
         slots, seen = [], set()
         for item in raw_slots[:4]:
@@ -1184,7 +1451,6 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             slots.append(value)
         if not 2 <= len(slots) <= 3:
             return Response({"error": "need_two_or_three_slots"}, status=400)
-
         for value in slots:
             start = from_ms(value)
             end = start + timedelta(minutes=dur)
@@ -1194,7 +1460,6 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 status__in=("scheduled", "live", "requested")).exists()
             if clash:
                 return Response({"error": "slot_conflict"}, status=400)
-
         earliest = min(from_ms(v) for v in slots)
         expires = min(earliest, timezone.now() + timedelta(days=3))
         cr = ClassRequest.objects.create(
@@ -1337,6 +1602,17 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         if not slot:
             parsed = num(request.data.get("slotId") or request.data.get("slot"))
             slot = cr.slots.filter(pk=parsed).first() if isinstance(parsed, int) else None
+        # Custom package requests may not have concrete timestamp slots; admin can supply startTs.
+        if not slot:
+            try:
+                start_ms = int(request.data.get("startTs") or 0)
+            except (TypeError, ValueError):
+                start_ms = 0
+            if start_ms:
+                dur0 = clamp_minutes(request.data.get("durMin") or cr.duration_min, 30)
+                slot = ClassSlot.objects.create(request=cr, start_ts=start_ms, duration_min=dur0, rank=(cr.slots.count() + 1))
+                cr.selected_slot = slot
+                cr.save(update_fields=["selected_slot"])
         if not slot:
             return Response({"error": "need_slot"}, status=400)
 
@@ -1381,17 +1657,36 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         cr.lesson = lesson
         cr.decided_at = timezone.now()
         cr.save(update_fields=["status", "assigned_teacher", "lesson", "decided_at"])
+        inv = None
         if adm:
             if cr.package_id and adm.package_id != cr.package_id:
                 adm.package = cr.package
             adm.teacher = teacher.name
             adm.save()
+            if cr.package_mode == "fixed" and cr.package_id:
+                inv = Invoice.objects.filter(student=adm.user, student_code=adm.code, package=cr.package, status__in=("unpaid","pending_cash","paid")).order_by("-created_at").first()
+                if not inv:
+                    inv = create_package_invoice(adm, cr.package, by_name=request.user.name)
+                    notify_family(cr, "fee_voucher", "Fee voucher %s ($%s) generated for %s. Pay fee to start class." % (inv.ref, inv.amount, adm.user.name))
+            # Custom package: generate voucher after teacher assignment/availability.
+            if cr.package_mode == "custom":
+                existing = Invoice.objects.filter(student=adm.user, student_code=adm.code, status__in=("unpaid","pending_cash","paid")).order_by("-created_at").first()
+                if not existing or existing.status == "paid":
+                    snap = cr.package_snapshot if isinstance(cr.package_snapshot, dict) else {}
+                    from .models import Package as Pkg
+                    temp = Pkg(name=snap.get("name") or "Custom package", price=int(snap.get("price") or 0), days=snap.get("days") or "", class_len=snap.get("classLen") or "", duration_min=clamp_minutes(snap.get("durationMin") or dur, 30), reports=snap.get("reports") or "Custom schedule", support=snap.get("support") or "")
+                    inv = create_package_invoice(adm, temp, by_name=request.user.name, note_extra="Custom package voucher generated after teacher assignment.")
+                    notify_family(cr, "fee_voucher", "Fee voucher %s ($%s) generated for %s after teacher assignment. Please pay to start class." % (inv.ref, inv.amount, adm.user.name))
+                    notify(teacher, "fee_wait", "New student %s (%s) assigned to you. Fee voucher %s ($%s) is waiting for payment." % (adm.user.name, adm.code, inv.ref, inv.amount))
         notify(teacher, "lesson", "Class assigned to you: %s on %s (%d min)."
                % (cr.course, start, dur))
-        notify_family(
-            cr, "lesson",
-            "Class scheduled: %s with %s at %s (%d min). Open Classes for the Join button."
-            % (cr.course, teacher.name, start, dur))
+        msg = "Class scheduled: %s with %s at %s (%d min)." % (cr.course, teacher.name, start, dur)
+        unpaid = Invoice.objects.filter(student=adm.user, student_code=adm.code, status__in=("unpaid","pending_cash")).exists() if adm else False
+        if unpaid:
+            msg += " Fee payment required before joining class."
+        else:
+            msg += " Open Classes for the Join button."
+        notify_family(cr, "lesson", msg)
         return Response({
             "ok": True,
             "lesson": LessonSerializer(lesson).data,
@@ -1792,6 +2087,13 @@ class LessonViewSet(viewsets.ModelViewSet):
         elif role != "observer":
             if not (staff or is_lesson_teacher or in_lesson):
                 return Response({"error": "forbidden"}, status=403)
+        # Payment gate: student/parent cannot mark attendance/join until fee paid.
+        if role != "observer" and not (staff or is_lesson_teacher) and in_lesson:
+            unpaid_q = Invoice.objects.filter(status__in=("unpaid", "pending_cash")).filter(
+                Q(student_code__in=my_codes) | Q(student_id__in=[me.id]) | Q(student_uid__in=[me.id]) | Q(student__parent=me)
+            )
+            if unpaid_q.exists():
+                return Response({"error": "payment_required"}, status=402)
         if matched.status in ("scheduled", "requested") and now >= matched.starts_at - timedelta(minutes=30):
             matched.status = "live"
         if role != "observer":
@@ -1809,7 +2111,6 @@ class LessonViewSet(viewsets.ModelViewSet):
                     if not att.get(who):
                         att[who] = 1
                         matched.attended = att
-                        # Idempotent: only increment once per lesson/student.
                         Admission.objects.filter(code=who).update(
                             attendance=F("attendance") + 1)
             matched.save()
@@ -2188,23 +2489,26 @@ class InvoiceViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], permission_classes=[IsTeacherOrAdmin])
     def pay(self, request, pk=None):
-        """Staff confirms manual payment (cash/bank/other). No gateway involved."""
         inv = self.get_object()
-        method = str(request.data.get("method") or "").strip().lower()[:30]
-        if method not in ("cash", "bank", "other"):
-            return Response({"error": "bad_method"}, status=400)
         if inv.status == "paid":
-            return Response({"error": "already_paid"}, status=400)
-        # Staff may confirm cash directly; a request is not mandatory.
+            return Response({"ok": True, "invoice": InvoiceSerializer(inv).data})
         inv.status = "paid"
         inv.paid_at = timezone.now()
-        inv.method = method
-        if inv.note.startswith("Cash payment requested"):
-            inv.note = inv.note.replace("Cash payment requested — awaiting confirmation.",
-                                        "Cash received and confirmed.")[:300]
+        inv.method = str(request.data.get("method") or inv.method or "cash")[:30]
+        inv.by = request.user.name
         inv.save()
-        notify(inv.student, "fee", "Fee received: %s $%s (%s). Jazakum Allahu Khairan!"
-               % (inv.title, inv.amount, inv.ref))
+        notify(inv.student, "fee", "Fee confirmed: %s $%s. You can now start your class." % (inv.title, inv.amount))
+        code = inv.student_code
+        uid = inv.student_uid or inv.student_id
+        seen = set()
+        for l in Lesson.objects.filter(status="scheduled").order_by("starts_at")[:300]:
+            match = (code and (l.student_code == code or any(s.get("studentId") == code for s in (l.roster or [])))) or (uid and l.student_uid == uid)
+            if not match or l.id in seen:
+                continue
+            seen.add(l.id)
+            if l.teacher_id:
+                notify(l.teacher, "lesson_paid", "Fee paid by %s (%s). Upcoming class: %s at %s." % (inv.student.name, code, l.course, l.starts_at))
+            notify(inv.student, "lesson_paid", "Payment received. Upcoming class: %s at %s. You may join when it is time." % (l.course, l.starts_at))
         return Response({"ok": True, "invoice": InvoiceSerializer(inv).data})
 
 

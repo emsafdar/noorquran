@@ -10,6 +10,7 @@ from channels.layers import get_channel_layer
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
 from django.db.models import Avg, Q
+from datetime import datetime, timedelta, timezone as dt_timezone
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.authtoken.models import Token
@@ -26,6 +27,8 @@ from .models import (
     Attempt,
     Booking,
     Cert,
+    ClassRequest,
+    ClassSlot,
     Complaint,
     Course,
     Faq,
@@ -36,6 +39,7 @@ from .models import (
     NewsItem,
     Notification,
     Package,
+    PackageSlot,
     Page,
     PasswordReset,
     Payroll,
@@ -98,14 +102,254 @@ def notify_admins(kind, text):
         notify(u, kind, text)
 
 
-def resolve_package(value):
+def resolve_course(value):
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    return Course.objects.filter(Q(slug=raw) | Q(name__iexact=raw)).first()
+
+
+def resolve_package(value, course=None):
     raw = str(value or "").strip()
     if not raw:
         return None
     qs = Package.objects.filter(Q(slug=raw) | Q(name__iexact=raw))
     if raw.isdigit():
         qs = qs | Package.objects.filter(pk=int(raw))
+    if course is not None:
+        course_obj = course if hasattr(course, "pk") else None
+        course_name = (course.name if hasattr(course, "name") else str(course or "")).strip()
+        course_slug = (course.slug if hasattr(course, "slug") else course_name).strip()
+        cq = Q(course__isnull=True)
+        if course_obj and getattr(course_obj, "pk", None):
+            cq = cq | Q(course=course_obj)
+        if course_name:
+            cq = cq | Q(course__name__iexact=course_name)
+        if course_slug:
+            cq = cq | Q(course__slug=course_slug)
+        qs = qs.filter(cq)
+    pkg = qs.first()
+    if pkg:
+        return pkg
+    qs = Package.objects.filter(Q(slug=raw) | Q(name__iexact=raw))
+    if raw.isdigit():
+        qs = qs | Package.objects.filter(pk=int(raw))
     return qs.first()
+
+
+def package_snapshot(pkg):
+    if not pkg:
+        return {}
+    course = pkg.course
+    slots = []
+    for s in pkg.slots.filter(active=True).select_related("teacher").order_by("order", "id"):
+        slots.append({
+            "id": "PS-%d" % s.id, "label": s.label or "", "weekday": s.weekday,
+            "startTime": s.start_time or "", "durationMin": s.duration_min or pkg.duration_min or 30,
+            "teacherUid": ("u-%d" % s.teacher_id) if s.teacher_id else "",
+            "teacherName": s.teacher_name or (s.teacher.name if s.teacher_id else ""),
+        })
+    return {
+        "id": pkg.slug, "name": pkg.name, "price": pkg.price,
+        "courseId": course.slug if course else "", "courseName": course.name if course else "",
+        "days": pkg.days or "", "classLen": pkg.class_len or "",
+        "durationMin": pkg.duration_min or 30, "subjects": pkg.subjects or "",
+        "reports": pkg.reports or "", "support": pkg.support or "", "slots": slots,
+    }
+
+
+def normalize_custom_slots(raw, default_duration=30):
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for i, item in enumerate(raw[:7]):
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or item.get("slot") or "").strip()[:120]
+        start_time = str(item.get("startTime") or item.get("time") or "").strip()[:16]
+        weekday = item.get("weekday")
+        try:
+            weekday = int(weekday) if weekday is not None and str(weekday) != "" else None
+        except (TypeError, ValueError):
+            weekday = None
+        if weekday is not None and not (0 <= weekday <= 6):
+            weekday = None
+        try:
+            dur = max(15, min(180, int(item.get("durationMin") or item.get("durMin") or default_duration)))
+        except (TypeError, ValueError):
+            dur = max(15, min(180, int(default_duration or 30)))
+        if not (label or start_time or weekday is not None):
+            continue
+        out.append({"id": "CS-%d" % (i + 1), "label": label, "weekday": weekday,
+                    "startTime": start_time, "durationMin": dur})
+    return out
+
+
+def ms_now():
+    return int(timezone.now().timestamp() * 1000)
+
+
+def create_package_invoice(adm, pkg, by_name="System", note_extra=""):
+    if not adm or not pkg:
+        return None
+    title = ("%s - %s" % (pkg.name, adm.course or "Course"))[:120]
+    note = "Package: %s. %s %s. %s" % (pkg.name, pkg.days or "", pkg.class_len or "", pkg.reports or "")
+    if note_extra:
+        note = (note + " " + str(note_extra)).strip()
+    inv = Invoice.objects.create(
+        student=adm.user, student_code=adm.code, student_uid=adm.user_id,
+        title=title, amount=max(0, int(pkg.price or 0)),
+        due_ts=ms_now() + 7 * 86400000, status="unpaid",
+        note=note[:300], package=pkg, by=(by_name or "System")[:80])
+    try:
+        s = SiteSettings.load()
+        pct = max(0, min(90, int(s.family_discount_pct or 0)))
+        min_kids = max(2, min(20, int(s.family_discount_min_kids or 3)))
+        if adm.parent and pct > 0:
+            kids = User.objects.filter(parent=adm.parent, role="student").count()
+            if kids >= min_kids:
+                inv.discount_pct = pct
+                inv.family_kids = kids
+                inv.amount = max(0, inv.amount - ((inv.amount * pct) // 100))
+                inv.note = ("%s (Family discount %d%% for %d kids)" % (inv.note, pct, kids))[:300]
+        inv.save()
+    except Exception:
+        pass
+    return inv
+
+
+def notify_teacher_waiting_fee(adm, teacher, inv):
+    if not teacher or not adm:
+        return
+    name = adm.user.name if adm.user_id else adm.code
+    notify(teacher, "fee_wait",
+           "New student %s (%s, %s) selected a package. Fee voucher %s ($%s) is waiting for payment."
+           % (name, adm.code, adm.course or "course", inv.ref if inv else "invoice", inv.amount if inv else 0))
+
+
+def notify_package_selection(adm, pkg, mode, inv=None, teachers=None):
+    parent = adm.parent or (adm.user if adm.user.role == "parent" else None)
+    target = adm.user
+    snap = package_snapshot(pkg) if pkg else (adm.package_snapshot or {})
+    pname = snap.get("name") or (pkg.name if pkg else "Custom package")
+    if mode == "fixed":
+        msg = "Package selected for %s: %s. Fee voucher %s ($%s) generated. Please pay to start classes." % (
+            adm.user.name, pname, inv.ref if inv else "", inv.amount if inv else 0)
+        notify(target, "fee_voucher", msg)
+        if parent and parent.id != target.id:
+            notify(parent, "fee_voucher", msg)
+        for t in (teachers or []):
+            notify_teacher_waiting_fee(adm, t, inv)
+    else:
+        msg = "Custom package request submitted for %s. Admin will arrange teacher availability; fee voucher will be generated after assignment." % adm.user.name
+        notify(target, "package_request", msg)
+        if parent and parent.id != target.id:
+            notify(parent, "package_request", msg)
+        notify_admins("package_request", "Custom package request for %s (%s, %s) needs teacher arrangement." % (adm.user.name, adm.code, adm.course or "course"))
+
+
+def setup_admission_package(adm, course_name, package_id=None, custom=False, custom_slots=None, duration_min=None):
+    course = resolve_course(course_name) or Course.objects.filter(name__iexact=str(course_name or "").strip()).first()
+    adm.course = course.name if course else str(course_name or adm.course or "")[:60]
+    if custom:
+        slots = normalize_custom_slots(custom_slots or [], duration_min or 30)
+        if len(slots) < 3:
+            return None, "custom_slots_required"
+        snap = {
+            "id": "custom", "name": "Custom package", "price": 0,
+            "courseId": course.slug if course else "", "courseName": adm.course,
+            "durationMin": max(15, min(180, int(duration_min or 30))),
+            "slots": slots, "custom": True,
+        }
+        adm.package = None
+        adm.package_mode = "custom"
+        adm.package_snapshot = snap
+        adm.custom_slots = slots
+        adm.save()
+        req = ClassRequest.objects.create(
+            student=adm.user, admission=adm, course=adm.course, package=None,
+            duration_min=snap["durationMin"], package_mode="custom",
+            package_snapshot=snap, timetable=slots, status="open",
+            note="Custom package requested at signup.")
+        for s in slots:
+            label = s.get("label") or "Custom slot"
+            if s.get("weekday") is not None and s.get("startTime"):
+                days = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]
+                label = "%s %s %s" % (days[s["weekday"]], s["startTime"], label)
+            # create placeholder availability slots using next-week timestamps are unknown; store as ClassSlot with future ts? Better keep in timetable and let admin handle.
+        notify_package_selection(adm, None, "custom")
+        return {"admission": adm, "request": req, "invoice": None}, None
+
+    pkg = resolve_package(package_id, course or adm.course)
+    if not pkg:
+        return None, "bad_package"
+    slots = list(pkg.slots.filter(active=True).select_related("teacher").order_by("order", "id"))
+    adm.package = pkg
+    adm.package_mode = "fixed"
+    adm.package_snapshot = package_snapshot(pkg)
+    adm.custom_slots = []
+    adm.save()
+    inv = create_package_invoice(adm, pkg)
+    teachers = []
+    seen = set()
+    for s in slots:
+        if s.teacher_id and s.teacher_id not in seen:
+            seen.add(s.teacher_id)
+            teachers.append(s.teacher)
+    # Fixed package: teacher/timetable is pre-defined; voucher is created now (no admin approval).
+    # Create a ClassRequest for tracking; if first slot has teacher, also create scheduled Lesson (join gated by payment).
+    req = ClassRequest.objects.create(
+        student=adm.user, admission=adm, course=adm.course, package=pkg,
+        duration_min=pkg.duration_min or 30, package_mode="fixed",
+        package_snapshot=adm.package_snapshot,
+        timetable=adm.package_snapshot.get("slots", []), status="ready" if slots else "open",
+        note="Fixed package selected at signup. Fee voucher generated.")
+    first_slot_obj = None
+    first_lesson = None
+    for i, s in enumerate(slots[:7]):
+        ts = int((timezone.now() + timedelta(days=1)).timestamp() * 1000) + i * 86400000
+        try:
+            wd = int(s.weekday)
+            hh, mm = [int(x) for x in str(s.start_time or "00:00").split(":")[:2]]
+            now = timezone.now()
+            days_ahead = (wd - now.weekday()) % 7
+            dt = (now + timedelta(days=days_ahead)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if dt <= now:
+                dt += timedelta(days=7)
+            ts = int(dt.timestamp() * 1000)
+        except Exception:
+            pass
+        cslot = ClassSlot.objects.create(request=req, start_ts=ts, duration_min=s.duration_min or pkg.duration_min or 30, rank=i)
+        if s.teacher_id:
+            from .models import TeacherInterest
+            TeacherInterest.objects.get_or_create(slot=cslot, teacher=s.teacher, defaults={"status": "accepted"})
+        if i == 0:
+            first_slot_obj = cslot
+            if s.teacher_id:
+                start = datetime.fromtimestamp(ts / 1000, tz=timezone.get_current_timezone())
+                lesson = Lesson.objects.create(
+                    lesson_type="individual", course=adm.course, teacher=s.teacher,
+                    teacher_name=s.teacher_name or s.teacher.name, student_code=adm.code,
+                    student_uid=adm.user_id, roster=[{"studentId": adm.code, "studentUid": ("u-%d" % adm.user_id), "name": adm.user.name}],
+                    room="class-temp", seats=2, starts_at=start,
+                    duration_min=s.duration_min or pkg.duration_min or 30,
+                    status="scheduled", note="Fixed package class. Payment required before join.")
+                lesson.room = "class-%d" % lesson.id
+                lesson.save()
+                first_lesson = lesson
+    if first_slot_obj:
+        req.selected_slot = first_slot_obj
+        req.student_notified = True
+    if first_lesson:
+        req.status = "scheduled"
+        req.assigned_teacher = first_lesson.teacher
+        req.lesson = first_lesson
+        req.decided_at = timezone.now()
+        adm.teacher = first_lesson.teacher_name
+        adm.save(update_fields=["teacher"])
+    req.save()
+    notify_package_selection(adm, pkg, "fixed", inv=inv, teachers=teachers)
+    return {"admission": adm, "request": req, "invoice": inv, "teachers": teachers, "lesson": first_lesson}, None
 
 
 def teacher_login_name(user):
@@ -156,6 +400,14 @@ class FamilySignupView(APIView):
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "signup"
 
+    def _pkg_args(self, data):
+        return {
+            "package_id": data.get("package") or data.get("packageId"),
+            "custom": bool(data.get("customPackage") or data.get("packageMode") == "custom"),
+            "custom_slots": data.get("customSlots") or data.get("slots") or [],
+            "duration_min": data.get("durationMin") or data.get("durMin"),
+        }
+
     def post(self, request):
         kind = request.data.get("kind", "self")
         password = request.data.get("password") or ""
@@ -168,39 +420,60 @@ class FamilySignupView(APIView):
                 return Response({"error": "missing_fields"}, status=400)
             if User.objects.filter(email=pemail).exists():
                 return Response({"error": "email_taken"}, status=400)
+            kids = request.data.get("kids", [])[:6]
+            if not kids:
+                return Response({"error": "missing_child"}, status=400)
+            for kid in kids:
+                course = (kid.get("course") or "")[:60] or "Noorani Qaida"
+                args = self._pkg_args(kid)
+                if not args["custom"] and not args["package_id"]:
+                    return Response({"error": "package_required"}, status=400)
+                if args["custom"] and len(normalize_custom_slots(args["custom_slots"], args["duration_min"] or 30)) < 3:
+                    return Response({"error": "custom_slots_required"}, status=400)
+                if not args["custom"] and not resolve_package(args["package_id"], course):
+                    return Response({"error": "bad_package"}, status=400)
             parent = User.objects.create_user(
                 email=pemail, password=password, name=pname,
                 phone=(request.data.get("phone") or "")[:30], role="parent")
             made = []
-            for kid in request.data.get("kids", [])[:6]:
+            for kid in kids:
                 made.append(self._make_child(parent, kid, password))
             token, _ = Token.objects.get_or_create(user=parent)
             return Response({"ok": True, "token": token.key, "user": UserSerializer(parent).data,
                              "students": made})
-        # self: one student account
         name = (request.data.get("name") or "").strip()
         email = (request.data.get("email") or "").strip().lower()
         if not name or not email:
             return Response({"error": "missing_fields"}, status=400)
         if User.objects.filter(email=email).exists():
             return Response({"error": "email_taken"}, status=400)
+        course = (request.data.get("course") or "")[:60] or "Noorani Qaida"
+        args = self._pkg_args(request.data)
+        if not args["custom"] and not args["package_id"]:
+            return Response({"error": "package_required"}, status=400)
+        if args["custom"] and len(normalize_custom_slots(args["custom_slots"], args["duration_min"] or 30)) < 3:
+            return Response({"error": "custom_slots_required"}, status=400)
+        if not args["custom"] and not resolve_package(args["package_id"], course):
+            return Response({"error": "bad_package"}, status=400)
         user = User.objects.create_user(
             email=email, password=password, name=name,
             phone=(request.data.get("phone") or "")[:30], role="student")
-        course = (request.data.get("course") or "")[:60] or "Noorani Qaida"
-        pkg = resolve_package(request.data.get("package") or request.data.get("packageId"))
         adm = Admission.objects.create(
-            user=user, parent_name="", phone=user.phone,
-            course=course, package=pkg, age=(request.data.get("age") or "")[:10],
+            user=user, phone=user.phone, email=email, course=course,
+            age=(request.data.get("age") or "")[:10],
             gender=(request.data.get("gender") or "")[:16])
-        notify(user, "admission",
-               "Admission created. Student ID: %s (%s). Next: send 2–3 preferred times in "
-               "Availability. Teachers show interest, you confirm a slot, admin assigns a teacher, "
-               "then it appears in Classes. Join opens 30 min before class." % (adm.code, course))
-        notify_admins("admission", "New self registration: %s (%s)." % (name, course))
+        pkg_result, err = setup_admission_package(adm, course, **args)
+        if err:
+            user.delete()
+            return Response({"error": err}, status=400)
+        inv = pkg_result.get("invoice") if pkg_result else None
         token, _ = Token.objects.get_or_create(user=user)
+        out = {"id": adm.code, "name": name, "course": adm.course,
+               "packageMode": adm.package_mode, "package": adm.package.slug if adm.package_id else "",
+               "packageName": (adm.package_snapshot or {}).get("name", ""),
+               "invoiceRef": inv.ref if inv else "", "invoiceAmount": inv.amount if inv else 0}
         return Response({"ok": True, "token": token.key, "user": UserSerializer(user).data,
-                         "students": [{"id": adm.code, "name": name, "course": course}]})
+                         "students": [out]})
 
     def _make_child(self, parent, kid, password):
         name = (kid.get("name") or "").strip()
@@ -212,16 +485,22 @@ class FamilySignupView(APIView):
             email=email, password=kid.get("password") or password,
             name=name, role="student", parent=parent)
         course = (kid.get("course") or "")[:60] or "Noorani Qaida"
-        pkg = resolve_package(kid.get("package") or kid.get("packageId"))
         adm = Admission.objects.create(
             user=user, parent=parent, parent_name=parent.name, phone=parent.phone,
-            course=course, package=pkg, age=(kid.get("age") or "")[:10],
+            course=course, age=(kid.get("age") or "")[:10],
             gender=(kid.get("gender") or "")[:16])
-        notify(parent, "admission",
-               "Admission created for %s. Student ID: %s (%s). Send 2–3 preferred times in "
-               "Availability; teachers show interest, you confirm a slot, then admin assigns "
-               "the teacher. The class appears in Classes." % (name, adm.code, course))
-        return {"id": adm.code, "name": name, "course": course}
+        args = self._pkg_args(kid)
+        pkg_result, err = setup_admission_package(adm, course, **args)
+        if err:
+            user.delete()
+            return {"error": err, "name": name}
+        inv = pkg_result.get("invoice") if pkg_result else None
+        notify_admins("admission", "New admission: %s (%s) under %s."
+                      % (name, adm.course, parent.name))
+        return {"id": adm.code, "name": name, "course": adm.course,
+                "packageMode": adm.package_mode, "package": adm.package.slug if adm.package_id else "",
+                "packageName": (adm.package_snapshot or {}).get("name", ""),
+                "invoiceRef": inv.ref if inv else "", "invoiceAmount": inv.amount if inv else 0}
 
 
 class AddChildView(APIView):
@@ -240,7 +519,16 @@ class AddChildView(APIView):
         if len(password) < 4:
             return Response({"error": "weak_child_password"}, status=400)
         course = (request.data.get("course") or "")[:60] or "Noorani Qaida"
-        pkg = resolve_package(request.data.get("package") or request.data.get("packageId"))
+        custom = bool(request.data.get("customPackage") or request.data.get("packageMode") == "custom")
+        package_id = request.data.get("package") or request.data.get("packageId")
+        custom_slots = request.data.get("customSlots") or request.data.get("slots") or []
+        duration_min = request.data.get("durationMin") or request.data.get("durMin")
+        if not custom and not package_id:
+            return Response({"error": "package_required"}, status=400)
+        if custom and len(normalize_custom_slots(custom_slots, duration_min or 30)) < 3:
+            return Response({"error": "custom_slots_required"}, status=400)
+        if not custom and not resolve_package(package_id, course):
+            return Response({"error": "bad_package"}, status=400)
         email = ("%s+%s@child.local" % (request.user.email.split("@")[0],
                                         secrets.token_hex(3))).lower()
         user = User.objects.create_user(
@@ -248,17 +536,23 @@ class AddChildView(APIView):
             role="student", parent=request.user)
         adm = Admission.objects.create(
             user=user, parent=request.user, parent_name=request.user.name,
-            phone=request.user.phone, course=course, package=pkg,
+            phone=request.user.phone, course=course,
             age=(request.data.get("age") or "")[:10],
             gender=(request.data.get("gender") or "")[:16])
-        notify(request.user, "admission",
-               "Admission created for %s. Student ID: %s (%s). %s logs in with Student ID + "
-               "this password. Send 2–3 preferred times in Availability; after teacher interest "
-               "and your confirmation, admin assigns the teacher."
-               % (name, adm.code, course, name))
+        pkg_result, err = setup_admission_package(adm, course, package_id=package_id,
+                                                  custom=custom, custom_slots=custom_slots,
+                                                  duration_min=duration_min)
+        if err:
+            user.delete()
+            return Response({"error": err}, status=400)
+        inv = pkg_result.get("invoice") if pkg_result else None
         notify_admins("admission", "New child admission: %s (%s) under parent %s."
                       % (name, course, request.user.name))
-        return Response({"ok": True, "student": {"id": adm.code, "name": name, "course": course}})
+        return Response({"ok": True, "student": {
+            "id": adm.code, "name": name, "course": adm.course,
+            "packageMode": adm.package_mode, "package": adm.package.slug if adm.package_id else "",
+            "packageName": (adm.package_snapshot or {}).get("name", ""),
+            "invoiceRef": inv.ref if inv else "", "invoiceAmount": inv.amount if inv else 0}})
 
 
 class LoginView(APIView):

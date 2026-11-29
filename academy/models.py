@@ -122,6 +122,8 @@ class Package(models.Model):
 
     slug = models.SlugField(max_length=40, unique=True)
     name = models.CharField(max_length=120, unique=True)
+    course = models.ForeignKey(
+        Course, null=True, blank=True, on_delete=models.SET_NULL, related_name="packages")
     price = models.PositiveIntegerField(default=0)
     days = models.CharField(max_length=120, blank=True, default="")
     class_len = models.CharField(max_length=120, blank=True, default="")
@@ -139,6 +141,27 @@ class Package(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class PackageSlot(models.Model):
+    """Fixed timetable slot for a package. Teacher is pre-assigned/available."""
+
+    package = models.ForeignKey(Package, on_delete=models.CASCADE, related_name="slots")
+    teacher = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.SET_NULL, related_name="package_slots")
+    teacher_name = models.CharField(max_length=80, blank=True, default="")
+    label = models.CharField(max_length=120, blank=True, default="")
+    weekday = models.PositiveSmallIntegerField(default=0)  # 0=Mon .. 6=Sun
+    start_time = models.CharField(max_length=16, blank=True, default="")  # HH:MM 24h
+    duration_min = models.PositiveIntegerField(default=0)  # 0 = use package duration
+    active = models.BooleanField(default=True)
+    order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["order", "id"]
+
+    def __str__(self):
+        return "%s: %s" % (self.package.name, self.label or self.start_time)
 
 
 class Review(models.Model):
@@ -251,6 +274,9 @@ class Admission(models.Model):
     course = models.CharField(max_length=60, blank=True, default="")
     package = models.ForeignKey(
         Package, null=True, blank=True, on_delete=models.SET_NULL, related_name="admissions")
+    package_mode = models.CharField(max_length=16, blank=True, default="")  # fixed/custom
+    package_snapshot = models.JSONField(default=dict, blank=True)
+    custom_slots = models.JSONField(default=list, blank=True)
     teacher = models.CharField(max_length=80, blank=True, default="")
     slot = models.CharField(max_length=60, blank=True, default="")
     age = models.CharField(max_length=10, blank=True, default="")
@@ -348,8 +374,8 @@ class ClassRequest(models.Model):
     """Student availability request; teacher candidates stay private to admins."""
 
     STATUS_CHOICES = [
-        ("open", "Open — collecting interest"),
-        ("ready", "Ready — slot confirmed"),
+        ("open", "Open - collecting interest"),
+        ("ready", "Ready - slot confirmed"),
         ("scheduled", "Scheduled"),
         ("cancelled", "Cancelled"),
         ("expired", "Expired"),
@@ -367,6 +393,9 @@ class ClassRequest(models.Model):
     package = models.ForeignKey(
         Package, null=True, blank=True, on_delete=models.SET_NULL, related_name="class_requests")
     duration_min = models.PositiveIntegerField(default=30)
+    package_mode = models.CharField(max_length=16, blank=True, default="")  # fixed/custom
+    package_snapshot = models.JSONField(default=dict, blank=True)
+    timetable = models.JSONField(default=list, blank=True)
     preference = models.CharField(max_length=10, choices=PREFERENCE_CHOICES, default="any")
     preferred_teacher = models.CharField(max_length=80, blank=True, default="")
     note = models.CharField(max_length=300, blank=True, default="")
@@ -496,6 +525,8 @@ class Invoice(models.Model):
     discount_pct = models.PositiveIntegerField(default=0)
     family_kids = models.PositiveIntegerField(default=0)
     admission = models.BooleanField(default=False)
+    package = models.ForeignKey(
+        Package, null=True, blank=True, on_delete=models.SET_NULL, related_name="invoices")
     by = models.CharField(max_length=80, blank=True, default="")
     paid_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

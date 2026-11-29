@@ -21,6 +21,7 @@ from .models import (
     NewsItem,
     Notification,
     Package,
+    PackageSlot,
     Page,
     PasswordReset,
     Payroll,
@@ -71,7 +72,8 @@ class TeacherProfileAdmin(admin.ModelAdmin):
 
 for _model, _opts in [
     (Course, ("name", "fee", "active")),
-    (Package, ("name", "price", "popular", "active")),
+    (Package, ("name", "course", "price", "popular", "active")),
+    (PackageSlot, ("package", "label", "weekday", "start_time", "teacher_name", "active")),
     (Review, ("name", "stars", "active", "created_at")),
     (Faq, ("q", "active")),
     (Slot, ("label", "active")),

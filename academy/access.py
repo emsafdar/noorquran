@@ -44,6 +44,35 @@ def lesson_for_room(room):
     return None
 
 
+def student_has_unpaid_invoice(user, lesson):
+    codes = {lesson.student_code} if lesson.student_code else set()
+    codes.update(str(s.get("studentId") or "") for s in (lesson.roster or []) if isinstance(s, dict))
+    codes.discard("")
+    student_ids = {lesson.student_uid} if lesson.student_uid else set()
+    for s in (lesson.roster or []):
+        if isinstance(s, dict):
+            uid = str(s.get("studentUid") or "")
+            if uid.startswith("u-") and uid[2:].isdigit():
+                student_ids.add(int(uid[2:]))
+    student_ids.discard(None)
+    from .models import Invoice
+    qs = Invoice.objects.filter(status__in=("unpaid", "pending_cash"))
+    q = Q()
+    if codes:
+        q |= Q(student_code__in=codes)
+    if student_ids:
+        q |= Q(student_id__in=student_ids) | Q(student_uid__in=student_ids)
+    if not q:
+        return False
+    # only gate for the student/parent who owns the lesson
+    own_codes = set(Admission.objects.filter(
+        Q(user=user) | Q(parent=user) | Q(email=user.email)
+    ).values_list("code", flat=True))
+    if not (own_codes & codes or user.id in student_ids):
+        return False
+    return qs.filter(q).exists()
+
+
 def user_can_join_lesson(user, lesson):
     """Token-derived user check. Never trust a client-supplied role or name."""
     if not user or not user.is_authenticated or not user.is_active:
@@ -61,17 +90,26 @@ def user_can_join_lesson(user, lesson):
         Q(user=user) | Q(parent=user) | Q(email=user.email)
     ).values_list("code", flat=True))
     if lesson.student_uid == user.id:
-        return True
-    if lesson.student_code and lesson.student_code in codes:
-        return True
-    for entry in (lesson.roster or []):
-        if not isinstance(entry, dict):
-            continue
-        if str(entry.get("studentUid") or "") in ("u-%d" % user.id, str(user.id)):
-            return True
-        if entry.get("studentId") and entry["studentId"] in codes:
-            return True
-    return False
+        allowed = True
+    elif lesson.student_code and lesson.student_code in codes:
+        allowed = True
+    else:
+        allowed = False
+        for entry in (lesson.roster or []):
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("studentUid") or "") in ("u-%d" % user.id, str(user.id)):
+                allowed = True
+                break
+            if entry.get("studentId") and entry["studentId"] in codes:
+                allowed = True
+                break
+    if not allowed:
+        return False
+    # Payment gate for normal registrations: block student/parent join when fee unpaid.
+    if user.role in ("student", "parent") and student_has_unpaid_invoice(user, lesson):
+        return False
+    return True
 
 
 def role_for_room(user):
