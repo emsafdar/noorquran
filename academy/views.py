@@ -1,6 +1,6 @@
 """API endpoints mirroring the previous server's RPCs (same rules, same shapes)."""
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 
 from django.db.models import F, Q
 from django.utils import timezone
@@ -124,7 +124,7 @@ def from_ms(v):
         return None
     if not v:
         return None
-    return datetime.fromtimestamp(v / 1000, tz=datetime.timezone.utc)
+    return datetime.fromtimestamp(v / 1000, tz=dt_timezone.utc)
 
 
 def uid_of(user):
@@ -158,21 +158,54 @@ def my_admission(user):
             .order_by("-created_at").first())
 
 
+def norm_text(value):
+    return str(value or "").strip().casefold()
+
+
+def teacher_profile_courses(prof):
+    return {norm_text(c.name) for c in prof.courses.all()} | {
+        norm_text(c.slug) for c in prof.courses.all()
+    }
+
+
+def resolve_teacher(name):
+    """Published teacher with a real login, matched by display/user name."""
+    name = str(name or "").strip()
+    if not name:
+        return None
+    return User.objects.filter(
+        Q(profile__active=True),
+        Q(name__iexact=name) | Q(profile__name__iexact=name),
+        role="teacher", is_active=True,
+    ).first()
+
+
+def link_admission_teacher(adm, teacher):
+    """Keep the student roster/permission lookup in sync with the lesson."""
+    if adm and teacher:
+        adm.teacher = teacher.name
+        adm.save(update_fields=["teacher"])
+
+
 def reserve_teacher(course_name, start_ms, dur_min):
-    """Least-loaded active staffer teaching this course (None if nobody free)."""
+    """Least-loaded published teacher for this course (None if nobody free)."""
     start = from_ms(start_ms)
     if not start:
         return None
     end = start + timedelta(minutes=dur_min or 30)
+    wanted = norm_text(course_name)
     best, best_load = None, None
-    for prof in TeacherProfile.objects.filter(active=True).prefetch_related("courses"):
-        names = [c.name for c in prof.courses.all()] + [c.slug for c in prof.courses.all()]
-        if course_name and course_name not in names:
+    qs = TeacherProfile.objects.filter(active=True, user__role="teacher",
+                                       user__is_active=True).prefetch_related("courses")
+    for prof in qs:
+        if not prof.user:
+            continue
+        if wanted and wanted not in teacher_profile_courses(prof):
             continue
         load = Lesson.objects.filter(
             teacher=prof.user, starts_at__lt=end,
             starts_at__gt=start - timedelta(minutes=180),
-            status__in=("scheduled", "live", "requested")).count() if prof.user else 0
+            status__in=("scheduled", "live", "requested")).count()
         if best is None or load < best_load:
             best, best_load = prof, load
     return best
@@ -691,16 +724,21 @@ class AdmissionViewSet(viewsets.ModelViewSet):
         adm = Admission.objects.filter(code=code).select_related("user").first() if code else None
         if code and not adm:
             return Response({"error": "not_found"}, status=404)
+        teacher = resolve_teacher(d.get("teacher"))
+        if str(d.get("teacher") or "").strip() and not teacher:
+            return Response({"error": "bad_teacher"}, status=400)
         if adm:
             u = adm.user
             u.name = name
             if d.get("email"):
                 u.email = str(d["email"])[:80]
             u.save()
-            for f in ("parent_name", "phone", "email", "age", "gender", "course", "teacher", "slot"):
+            for f in ("parent_name", "phone", "email", "age", "gender", "course", "slot"):
                 key = {"parent_name": "parentName"}.get(f, f)
                 if key in d:
                     setattr(adm, f, str(d[key])[:200])
+            if "teacher" in d:
+                adm.teacher = teacher.name if teacher else ""
             adm.save()
             return Response({"ok": True, "id": adm.code})
         email = str(d.get("email") or "")[:80].lower() or None
@@ -716,7 +754,7 @@ class AdmissionViewSet(viewsets.ModelViewSet):
             user=user, parent_name=str(d.get("parentName") or "")[:80],
             phone=str(d.get("phone") or "")[:30], email=email,
             age=str(d.get("age") or "")[:10], gender=str(d.get("gender") or "")[:16],
-            course=course, teacher=str(d.get("teacher") or "")[:80],
+            course=course, teacher=teacher.name if teacher else "",
             slot=str(d.get("slot") or "")[:60], paid=True)
         notify_admins("admission", "New student added: %s (%s)" % (name, course))
         return Response({"ok": True, "id": adm.code})
@@ -829,13 +867,16 @@ class BookingViewSet(viewsets.ModelViewSet):
         except (TypeError, ValueError):
             dur = 30
         override = str(request.data.get("teacher") or "").strip()[:80]
-        teacher, teacher_name = None, override
-        if not override:
-            prof = reserve_teacher(b.course or "Noorani Qaida", start_ms, dur)
-            if prof and prof.user:
-                teacher, teacher_name = prof.user, prof.user.name
+        teacher, teacher_name = None, ""
+        if override:
+            teacher = resolve_teacher(override)
+            if not teacher:
+                return Response({"error": "bad_teacher"}, status=400)
+            teacher_name = teacher.name
         else:
-            teacher = User.objects.filter(name__iexact=override, role="teacher").first()
+            prof = reserve_teacher(b.course or "Noorani Qaida", start_ms, dur)
+            if prof:
+                teacher, teacher_name = prof.user, prof.user.name
         lesson = Lesson.objects.create(
             lesson_type="individual", course=b.course or "Noorani Qaida",
             teacher=teacher, teacher_name=teacher_name,
@@ -932,7 +973,8 @@ class AccountRequestViewSet(viewsets.ModelViewSet):
                 phone=r.phone, course=r.course or "Noorani Qaida")
             r.student_code = adm.code
             notify(user, "admission",
-                   "Your admission is created. Student ID / Room ID: %s (%s). Use it to join class."
+                   "Admission created. Student ID: %s (%s). Admin will assign a teacher and "
+                   "schedule your first class; you can also request one from Classes."
                    % (adm.code, adm.course))
             notify(user, "approval", "Your Noor-E-Quran account is approved (%s). Login with %s."
                    % (role, email))
@@ -1037,16 +1079,16 @@ class LessonViewSet(viewsets.ModelViewSet):
     def schedule(self, request):
         d = request.data
         me = request.user
-        teacher_name = str(d.get("teacher") or "")[:80]
-        if not teacher_name and me.role == "teacher":
-            prof = getattr(me, "profile", None)
-            teacher_name = me.name
-        if not teacher_name:
-            return Response({"error": "missing_teacher"}, status=400)
-        teacher = User.objects.filter(Q(name__iexact=teacher_name) | Q(profile__name__iexact=teacher_name),
-                                      role="teacher").first()
+        teacher_name = str(d.get("teacher") or "").strip()[:80]
+        teacher = None
+        if teacher_name:
+            teacher = resolve_teacher(teacher_name)
+            if not teacher:
+                return Response({"error": "bad_teacher"}, status=400)
+            teacher_name = teacher.name
         student_code = str(d.get("studentId") or "")[:40]
         student_uid = None
+        adm = None
         if student_code:
             adm = reg_owner(student_code)
             if not adm:
@@ -1063,6 +1105,18 @@ class LessonViewSet(viewsets.ModelViewSet):
             dur = max(15, min(180, int(d.get("durMin") or 30)))
         except (TypeError, ValueError):
             dur = 30
+        auto = False
+        if not teacher and me.role == "teacher":
+            teacher, teacher_name = me, me.name
+        if not teacher and adm:
+            teacher = resolve_teacher(adm.teacher)
+            teacher_name = teacher.name if teacher else ""
+        if not teacher:
+            prof = reserve_teacher(
+                str(d.get("course") or "")[:60] or (adm.course if adm else ""),
+                start_ms, dur)
+            if prof:
+                teacher, teacher_name, auto = prof.user, prof.user.name, True
         try:
             seats = max(2, min(30, int(d.get("seats") or 2)))
         except (TypeError, ValueError):
@@ -1075,13 +1129,23 @@ class LessonViewSet(viewsets.ModelViewSet):
             title=title, lesson_type=lesson_type, course=str(d.get("course") or "")[:60],
             teacher=teacher, teacher_name=teacher_name, student_code=student_code,
             student_uid=student_uid, roster=[], room=room or "class-temp",
-            seats=seats, starts_at=from_ms(start_ms), duration_min=dur, status="scheduled")
+            seats=seats, starts_at=from_ms(start_ms), duration_min=dur,
+            status="scheduled" if teacher else "requested", auto=auto)
         if not room:
             lesson.room = "class-%d" % lesson.id
             lesson.save()
+        if teacher:
+            link_admission_teacher(adm, teacher)
+            notify(teacher, "lesson", "Class assigned to you: %s on %s."
+                   % (lesson.course, lesson.starts_at))
         if student_uid:
             notify(User.objects.get(pk=student_uid), "lesson",
-                   "Class scheduled: %s with %s." % (lesson.course, teacher_name))
+                   ("Class scheduled: %s with %s." % (lesson.course, teacher_name))
+                   if teacher else ("Class requested: %s. Staff will assign a teacher."
+                                    % lesson.course))
+        if not teacher:
+            notify_admins("lesson", "Class needs a teacher: %s for %s."
+                          % (lesson.course, student_code or "group"))
         return Response({"ok": True, "lesson": LessonSerializer(lesson).data}, status=201)
 
     @action(detail=False, methods=["post"])
@@ -1109,25 +1173,32 @@ class LessonViewSet(viewsets.ModelViewSet):
             dur = max(15, min(180, int(d.get("durMin") or 30)))
         except (TypeError, ValueError):
             dur = 30
-        course = str(d.get("course") or "")[:60] or "Quran Class"
-        prof = reserve_teacher(course, start_ms, dur)
+        course = str(d.get("course") or "")[:60] or (adm.course if adm else "") or "Quran Class"
+        teacher = resolve_teacher(adm.teacher) if adm else None
+        auto = False
+        if not teacher:
+            prof = reserve_teacher(course, start_ms, dur)
+            if prof:
+                teacher, auto = prof.user, True
         lesson = Lesson.objects.create(
             lesson_type="individual", course=course,
-            teacher=prof.user if prof and prof.user else None,
-            teacher_name=prof.user.name if prof and prof.user else "",
+            teacher=teacher, teacher_name=teacher.name if teacher else "",
             student_code=student_code, student_uid=me.id,
             roster=[{"studentId": student_code,
                       "studentUid": ("u-%d" % adm.user_id) if adm else ("u-%d" % me.id),
                       "name": adm.user.name if adm else me.name}],
             room="class-temp", starts_at=from_ms(start_ms), duration_min=dur,
-            status="scheduled" if prof else "requested", auto=bool(prof),
+            status="scheduled" if teacher else "requested", auto=auto,
             note=str(d.get("note") or "")[:200])
         lesson.room = "class-%d" % lesson.id
         lesson.save()
-        notify_admins("lesson", "New class request for %s" % student_code)
-        if prof and prof.user:
-            notify(prof.user, "lesson", "Reserved for individual class: %s." % course)
-            notify(me, "lesson", "Individual class booked: %s with %s." % (course, prof.user.name))
+        if teacher:
+            link_admission_teacher(adm, teacher)
+            notify(teacher, "lesson", "Reserved for individual class: %s on %s."
+                   % (course, lesson.starts_at))
+            notify(me, "lesson", "Individual class booked: %s with %s." % (course, teacher.name))
+        else:
+            notify_admins("lesson", "Class needs a teacher: %s for %s." % (course, student_code))
         return Response({"ok": True, "lesson": LessonSerializer(lesson).data}, status=201)
 
     @action(detail=True, methods=["post"])
@@ -1135,15 +1206,33 @@ class LessonViewSet(viewsets.ModelViewSet):
         if not (request.user.role in ("teacher", "admin") or request.user.is_staff):
             return Response({"error": "forbidden"}, status=403)
         lesson = self.get_object()
+        override = str(request.data.get("teacher") or "").strip()[:80]
+        teacher = None
+        if override:
+            teacher = resolve_teacher(override)
+            if not teacher:
+                return Response({"error": "bad_teacher"}, status=400)
+        elif request.user.role == "teacher" and TeacherProfile.objects.filter(
+                user=request.user, active=True).exists():
+            teacher = request.user
+        elif lesson.teacher_id:
+            teacher = lesson.teacher
+        elif lesson.teacher_name:
+            teacher = resolve_teacher(lesson.teacher_name)
+            if not teacher:
+                return Response({"error": "bad_teacher"}, status=400)
+        if not teacher:
+            return Response({"error": "bad_teacher"}, status=400)
+        lesson.teacher = teacher
+        lesson.teacher_name = teacher.name
         lesson.status = "scheduled"
-        if request.data.get("teacher"):
-            lesson.teacher_name = str(request.data["teacher"])[:80]
-        if not lesson.teacher_name:
-            lesson.teacher_name = request.user.name
         lesson.save()
+        link_admission_teacher(reg_owner(lesson.student_code), teacher)
+        notify(teacher, "lesson", "Class confirmed for you: %s on %s."
+               % (lesson.course, lesson.starts_at))
         if lesson.student_uid:
             notify(User.objects.get(pk=lesson.student_uid), "lesson",
-                   "Class confirmed: %s." % lesson.course)
+                   "Class confirmed: %s with %s." % (lesson.course, teacher.name))
         return Response({"ok": True, "lesson": LessonSerializer(lesson).data})
 
     @action(detail=True, methods=["post"])

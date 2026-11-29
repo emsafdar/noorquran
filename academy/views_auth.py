@@ -183,8 +183,9 @@ class FamilySignupView(APIView):
             course=course, age=(request.data.get("age") or "")[:10],
             gender=(request.data.get("gender") or "")[:16])
         notify(user, "admission",
-               "Your admission is created. Student ID / Room ID: %s (%s). Use it to join class."
-               % (adm.code, course))
+               "Admission created. Student ID: %s (%s). Next: admin assigns a teacher in "
+               "Admin → Students, then schedules your first class in Admin → Classes (or you can "
+               "request one there). Use the Student ID to join class." % (adm.code, course))
         notify_admins("admission", "New self registration: %s (%s)." % (name, course))
         token, _ = Token.objects.get_or_create(user=user)
         return Response({"ok": True, "token": token.key, "user": UserSerializer(user).data,
@@ -205,7 +206,8 @@ class FamilySignupView(APIView):
             course=course, age=(kid.get("age") or "")[:10],
             gender=(kid.get("gender") or "")[:16])
         notify(parent, "admission",
-               "Admission created for %s. Student ID / Room ID: %s (%s)."
+               "Admission created for %s. Student ID: %s (%s). Admin will assign a teacher and "
+               "schedule the first class; you can also request one from Classes."
                % (name, adm.code, course))
         return {"id": adm.code, "name": name, "course": course}
 
@@ -237,8 +239,9 @@ class AddChildView(APIView):
             age=(request.data.get("age") or "")[:10],
             gender=(request.data.get("gender") or "")[:16])
         notify(request.user, "admission",
-               "Admission created for %s. Student ID / Room ID: %s (%s). "
-               "%s logs in with this Student ID + the password you set."
+               "Admission created for %s. Student ID: %s (%s). %s logs in with this Student ID "
+               "+ your password. Admin will assign a teacher and schedule the first class; you can "
+               "also request one from Classes."
                % (name, adm.code, course, name))
         notify_admins("admission", "New child admission: %s (%s) under parent %s."
                       % (name, course, request.user.name))

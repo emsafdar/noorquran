@@ -186,6 +186,21 @@ small loader such as `python-dotenv`. Never commit `.env.local`.
 4. Register students/parents. Admissions and progress are visible only to the
    account owner, their teacher and admins — a phone number or student ID alone
    does not unlock records.
+5. After a student registration, use this flow:
+   1. **Admin → Students → Edit**: choose the assigned teacher (only published
+      teachers with a login appear). The student list shows “teacher TBD” until
+      this is done.
+   2. **Admin → Students → Schedule class** (or **Admin → Classes**): pick the
+      student, course, date and time. Leaving Teacher blank uses the student's
+      assigned teacher; if none is assigned, the backend auto-reserves the
+      least-busy published teacher for that course (case-insensitive).
+   3. If nobody is free, the class is saved as `requested` and admins are
+      notified. Assign a teacher from **Classes → Confirm**; a class is never
+      left “scheduled” without a real teacher.
+   4. The teacher and family receive notifications. The Join button only
+      appears from 30 minutes before the start until 30 minutes after the end.
+   Parents/students can also request a class themselves from **Classes**; the
+   same assigned-teacher-first, auto-reserve-second logic applies.
 
 ---
 

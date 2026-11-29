@@ -169,6 +169,102 @@ class CertificateTests(TestCase):
         self.assertIn(res.status_code, (403, 404))
 
 
+class StudentOnboardingTests(TestCase):
+    """Registration -> teacher assignment -> first scheduled class."""
+
+    def setUp(self):
+        self.admin = make_user("admin@example.com", "admin", "Admin", is_staff=True)
+        self.parent = make_user("parent@example.com", "parent", "Parent")
+        self.student = make_user("student@example.com", "student", "Child", parent=self.parent)
+        self.teacher = make_user("teacher@example.com", "teacher", "Teacher One")
+        self.course = Course.objects.create(name="Noorani Qaida", fee=40)
+        self.profile = TeacherProfile.objects.create(user=self.teacher, active=True)
+        self.profile.courses.set([self.course])
+        self.adm = Admission.objects.create(
+            user=self.student, parent=self.parent, course="noorani qaida")
+        self.start = int((timezone.now() + timedelta(days=1)).timestamp() * 1000)
+        self.client = APIClient()
+        self.client.force_authenticate(self.admin)
+
+    def test_admin_teacher_field_only_accepts_published_teachers(self):
+        res = self.client.post("/api/admissions/save/", {
+            "id": self.adm.code, "studentName": "Child", "course": "noorani qaida",
+            "teacher": "Teacher One",
+        }, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.adm.refresh_from_db()
+        self.assertEqual(self.adm.teacher, "Teacher One")
+
+        bad = self.client.post("/api/admissions/save/", {
+            "id": self.adm.code, "studentName": "Child", "course": "noorani qaida",
+            "teacher": "Typo Teacher",
+        }, format="json")
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(bad.json()["error"], "bad_teacher")
+
+    def test_schedule_uses_assigned_teacher_and_keeps_roster_in_sync(self):
+        self.adm.teacher = "Teacher One"
+        self.adm.save()
+        res = self.client.post("/api/lessons/schedule/", {
+            "studentId": self.adm.code, "course": "Noorani Qaida",
+            "startTs": self.start, "durMin": 30,
+        }, format="json")
+        self.assertEqual(res.status_code, 201)
+        lesson = Lesson.objects.get(pk=res.json()["lesson"]["id"].split("-")[1])
+        self.assertEqual(lesson.teacher_id, self.teacher.id)
+        self.assertEqual(lesson.status, "scheduled")
+        self.adm.refresh_from_db()
+        self.assertEqual(self.adm.teacher, "Teacher One")
+
+    def test_schedule_without_a_teacher_stays_requested(self):
+        res = self.client.post("/api/lessons/schedule/", {
+            "studentId": self.adm.code, "course": "Course Nobody Teaches",
+            "startTs": self.start, "durMin": 30,
+        }, format="json")
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(res.json()["lesson"]["status"], "requested")
+        self.assertFalse(Lesson.objects.get(pk=res.json()["lesson"]["id"].split("-")[1]).teacher_id)
+
+    def test_reserve_matches_course_case_insensitively(self):
+        parent_client = APIClient()
+        parent_client.force_authenticate(self.parent)
+        res = parent_client.post("/api/lessons/request_lesson/", {
+            "studentId": self.adm.code, "course": "NOORANI QAIDA",
+            "startTs": self.start, "durMin": 30,
+        }, format="json")
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(res.json()["lesson"]["teacher"], "Teacher One")
+        self.assertEqual(res.json()["lesson"]["status"], "scheduled")
+
+    def test_request_uses_student_assigned_teacher_first(self):
+        other = make_user("other@example.com", "teacher", "Other Teacher")
+        other_prof = TeacherProfile.objects.create(user=other, active=True)
+        other_prof.courses.set([self.course])
+        self.adm.teacher = "Other Teacher"
+        self.adm.save()
+        parent_client = APIClient()
+        parent_client.force_authenticate(self.parent)
+        res = parent_client.post("/api/lessons/request_lesson/", {
+            "studentId": self.adm.code, "course": "Noorani Qaida",
+            "startTs": self.start, "durMin": 30,
+        }, format="json")
+        self.assertEqual(res.json()["lesson"]["teacher"], "Other Teacher")
+
+    def test_confirm_requires_a_real_published_teacher(self):
+        lesson = Lesson.objects.create(
+            lesson_type="individual", course="Noorani Qaida", student_code=self.adm.code,
+            student_uid=self.student.id, starts_at=timezone.now() + timedelta(days=1),
+            duration_min=30, status="requested")
+        bad = self.client.post("/api/lessons/%d/confirm/" % lesson.pk, {}, format="json")
+        self.assertEqual(bad.status_code, 400)
+        good = self.client.post("/api/lessons/%d/confirm/" % lesson.pk,
+                                {"teacher": "Teacher One"}, format="json")
+        self.assertEqual(good.status_code, 200)
+        lesson.refresh_from_db()
+        self.assertEqual(lesson.teacher_id, self.teacher.id)
+        self.assertEqual(lesson.status, "scheduled")
+
+
 class LessonPermissionTests(TestCase):
     def setUp(self):
         self.admin = make_user("admin@example.com", "admin", "Admin", is_staff=True)
