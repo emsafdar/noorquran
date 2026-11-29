@@ -13,7 +13,7 @@ from django.utils import timezone
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
-from .models import AccountRequest, Admission, Invoice, Lesson, User
+from .models import AccountRequest, Admission, Course, Invoice, Lesson, TeacherProfile, User
 from .routing import websocket_urlpatterns
 
 
@@ -66,6 +66,65 @@ class TeacherApplyTests(TestCase):
                           {"approve": True, "role": "teacher"}, format="json")
         self.assertEqual(res.status_code, 400)
         self.assertFalse(User.objects.filter(email="ayesha@example.com").exists())
+
+
+class TeacherCourseAssignmentTests(TestCase):
+    def setUp(self):
+        self.admin = make_user("admin@example.com", "admin", "Admin", is_staff=True)
+        self.course = Course.objects.create(name="Noorani Qaida", fee=40)
+        self.hidden = Course.objects.create(name="Hidden Course", fee=10, active=False)
+        self.profile = TeacherProfile.objects.create(name="Teacher One", active=False)
+        self.client = APIClient()
+        self.client.force_authenticate(self.admin)
+
+    def test_teacher_endpoint_accepts_teacher_id_and_publishes_courses(self):
+        res = self.client.post("/api/teachers/%d/set_courses/" % self.profile.pk,
+                               {"courses": [self.course.slug]}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["courses"], [self.course.slug])
+
+        listing = APIClient().get("/api/teachers/").json()
+        row = next(t for t in listing if t["id"] == "t-%d" % self.profile.pk)
+        self.assertEqual(row["courses"], [self.course.slug])
+        self.assertTrue(row["active"])
+
+    def test_legacy_user_endpoint_accepts_prefixed_teacher_id(self):
+        res = self.client.post("/api/users/t-%d/set_courses/" % self.profile.pk,
+                               {"courses": [self.course.slug]}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.profile.refresh_from_db()
+        self.assertEqual(list(self.profile.courses.values_list("slug", flat=True)),
+                         [self.course.slug])
+
+    def test_django_admin_assignment_is_visible_to_the_website(self):
+        self.profile.courses.add(self.course)
+        listing = APIClient().get("/api/teachers/").json()
+        row = next(t for t in listing if t["id"] == "t-%d" % self.profile.pk)
+        self.assertEqual(row["courses"], [self.course.slug])
+
+    def test_inactive_courses_are_ignored_and_clearing_unpublishes(self):
+        res = self.client.post("/api/teachers/%d/set_courses/" % self.profile.pk,
+                               {"courses": [self.hidden.slug]}, format="json")
+        self.assertEqual(res.json()["courses"], [])
+        self.profile.refresh_from_db()
+        self.assertFalse(self.profile.active)
+
+        res = self.client.post("/api/teachers/%d/set_courses/" % self.profile.pk,
+                               {"courses": [self.course.slug]}, format="json")
+        self.assertEqual(res.json()["courses"], [self.course.slug])
+        res = self.client.post("/api/teachers/%d/set_courses/" % self.profile.pk,
+                               {"courses": []}, format="json")
+        self.assertEqual(res.json()["courses"], [])
+        self.profile.refresh_from_db()
+        self.assertFalse(self.profile.active)
+
+    def test_non_admin_cannot_assign_courses(self):
+        teacher = make_user("teacher@example.com", "teacher", "Teacher Two")
+        client = APIClient()
+        client.force_authenticate(teacher)
+        res = client.post("/api/teachers/%d/set_courses/" % self.profile.pk,
+                          {"courses": [self.course.slug]}, format="json")
+        self.assertIn(res.status_code, (403, 404))
 
 
 class LessonPermissionTests(TestCase):

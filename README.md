@@ -257,15 +257,21 @@ Base URL: `/api/`. Login returns a token — send it as
 | savePayroll/listPayrolls/payPayroll/deletePayroll | /api/payrolls/ (`PR-` ids) |
 | listNotifications/markNotifRead | GET /api/notifications/, POST /api/notifications/mark_read/ |
 | admin users | GET /api/users/, POST /api/users/:id/... , /api/users/export/, /api/users/import_users/ |
-| teacher profile + courses | GET+PUT /api/teachers/mine/, POST /api/users/:id/set_courses/ |
-| Live classroom WS | `ws(s)://HOST/ws/class/<room>/` — JSON `{t: signal\|chat\|sync\|join\|leave, ...}` |
-| Live notifications WS | `ws(s)://HOST/ws/notifs/?token=<token>` |
+| teacher profile + courses | GET+PUT /api/teachers/mine/, POST /api/teachers/:id/set_courses/ (`u-`/`t-` ids also work on the legacy `/api/users/:id/set_courses/`) |
+| Live classroom WS | `ws(s)://HOST/ws/class/<room>/` — token in subprotocol `nq-<40 hex>`, JSON `{t: signal\|chat\|sync\|join\|leave, ...}` |
+| Live notifications WS | `ws(s)://HOST/ws/notifs/` — token in subprotocol `nq-<40 hex>` |
 
 ---
 
 ## Remaining production notes
 
-- Wire the reset-code sender (currently printed to console) to SMS/WhatsApp.
+- Password-reset codes are emailed through Brevo. Set `BREVO_API_KEY` and
+  `BREVO_SENDER_EMAIL` in Vercel; until then the endpoint returns 503 and no
+  code is issued. Codes are never printed or returned by the API.
 - Manual payment is cash/bank confirmed by staff. If a gateway is added later,
   keep `/pay/` staff/webhook-only and do not accept client-declared success.
-- Back up the hosted Postgres database regularly.
+- Back up the hosted Postgres database regularly (see Backup above).
+- Accepted risks: tokens live in browser `localStorage` (XSS could read them);
+  roster presence is per Function instance; the UI polls notifications over
+  HTTP instead of keeping a live notification socket; Vercel caps sockets at
+  `maxDuration` (300s) so the frontend reconnects.

@@ -86,6 +86,24 @@ def num(old_id):
     return old_id
 
 
+def assign_profile_courses(prof, wanted):
+    """Publish only active courses, and publish the teacher only if any remain."""
+    valid = []
+    for cid in (wanted or [])[:20]:
+        c = Course.objects.filter(slug=str(cid)).first()
+        if c is None:
+            try:
+                c = Course.objects.filter(pk=int(str(cid))).first()
+            except (TypeError, ValueError):
+                c = None
+        if c and c.active:
+            valid.append(c)
+    prof.courses.set(valid)
+    prof.active = bool(valid)
+    prof.save()
+    return valid
+
+
 def ms_now():
     return int(timezone.now().timestamp() * 1000)
 
@@ -420,26 +438,20 @@ class UserViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"])
     def set_courses(self, request, pk=None):
-        prof = TeacherProfile.objects.filter(user_id=pk).first()
+        """Legacy route. Accepts u-<id>, t-<id> or a bare profile/user id."""
+        raw = str(pk or "")
+        prof = None
+        if raw.lower().startswith("t-"):
+            prof = TeacherProfile.objects.filter(pk=num(raw)).first()
+        else:
+            user_id = num(raw)
+            if isinstance(user_id, int):
+                prof = TeacherProfile.objects.filter(user_id=user_id).first()
+                if not prof:
+                    prof = TeacherProfile.objects.filter(pk=user_id).first()
         if not prof:
-            try:
-                prof = TeacherProfile.objects.get(pk=num(request.data.get("profile_id", pk)))
-            except (TeacherProfile.DoesNotExist, TypeError, ValueError):
-                return Response({"error": "not_found"}, status=404)
-        want = request.data.get("courses", [])
-        valid = []
-        for cid in want[:20]:
-            c = Course.objects.filter(slug=str(cid)).first()
-            if c is None:
-                try:
-                    c = Course.objects.filter(pk=int(str(cid))).first()
-                except (TypeError, ValueError):
-                    c = None
-            if c and c.active:
-                valid.append(c)
-        prof.courses.set(valid)
-        prof.active = bool(valid)
-        prof.save()
+            return Response({"error": "not_found"}, status=404)
+        valid = assign_profile_courses(prof, request.data.get("courses", []))
         return Response({"id": "t-%d" % prof.id, "name": prof.display_name(),
                          "courses": [c.slug for c in valid]})
 
@@ -574,6 +586,14 @@ class TeacherProfileViewSet(viewsets.ModelViewSet):
             prof.active = bool(d["active"])
         prof.save()
         return Response(TeacherProfileSerializer(prof).data)
+
+    @action(detail=True, methods=["post"])
+    def set_courses(self, request, pk=None):
+        """Admin-only course assignment using the teacher profile id."""
+        prof = self.get_object()
+        valid = assign_profile_courses(prof, request.data.get("courses", []))
+        return Response({"id": "t-%d" % prof.id, "name": prof.display_name(),
+                         "courses": [c.slug for c in valid]})
 
     @action(detail=False, methods=["get", "put"])
     def mine(self, request):
