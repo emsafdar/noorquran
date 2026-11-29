@@ -1498,7 +1498,7 @@ class CertViewSet(viewsets.ModelViewSet):
 
     def get_permissions(self):
         if self.action in ("list", "retrieve"):
-            return [IsAuthenticated()]
+            return [IsAdmin()]
         if self.action == "verify":
             return [AllowAny()]
         return [IsTeacherOrAdmin()]

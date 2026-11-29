@@ -13,7 +13,7 @@ from django.utils import timezone
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
-from .models import AccountRequest, Admission, Course, Invoice, Lesson, TeacherProfile, User
+from .models import AccountRequest, Admission, Cert, Course, Invoice, Lesson, TeacherProfile, User
 from .routing import websocket_urlpatterns
 
 
@@ -145,6 +145,27 @@ class TeacherCourseAssignmentTests(TestCase):
         client.force_authenticate(teacher)
         res = client.post("/api/teachers/%d/set_courses/" % self.profile.pk,
                           {"courses": [self.course.slug]}, format="json")
+        self.assertIn(res.status_code, (403, 404))
+
+
+class CertificateTests(TestCase):
+    def setUp(self):
+        self.admin = make_user("admin@example.com", "admin", "Admin", is_staff=True)
+        self.parent = make_user("parent@example.com", "parent", "Parent")
+        Cert.objects.create(user=self.parent, code="CERT-123", student_name="Child",
+                            course="Noorani Qaida")
+
+    def test_admin_can_list_all_certificates(self):
+        client = APIClient()
+        client.force_authenticate(self.admin)
+        res = client.get("/api/certs/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.json()), 1)
+
+    def test_non_admin_cannot_list_all_certificates(self):
+        client = APIClient()
+        client.force_authenticate(self.parent)
+        res = client.get("/api/certs/")
         self.assertIn(res.status_code, (403, 404))
 
 
