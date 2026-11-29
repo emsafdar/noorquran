@@ -13,7 +13,6 @@ import re
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from rest_framework.authtoken.models import Token
-from urllib.parse import parse_qs
 
 from .access import lesson_for_room, role_for_room, user_can_join_lesson
 
@@ -27,17 +26,15 @@ CLOSE_NO_LESSON = 4404
 
 
 def _offered_token(scope):
-    """Return (token_key, subprotocol_to_accept) from the handshake."""
+    """Return (token_key, subprotocol_to_accept) from the handshake.
+
+    Tokens are only accepted as a subprotocol. URLs are logged by proxies, so
+    a `?token=` login must never work.
+    """
     for value in scope.get("subprotocols", []) or []:
         match = TOKEN_SUBPROTOCOL.match(str(value))
         if match:
             return match.group(1).lower(), str(value)
-    # Legacy query-string tokens still work for older clients but are not
-    # emitted by the current frontend (URLs end up in logs).
-    query = parse_qs((scope.get("query_string") or b"").decode("latin-1"))
-    key = (query.get("token") or [None])[0]
-    if key and TOKEN_SUBPROTOCOL.fullmatch("nq-" + key):
-        return key.lower(), None
     return None, None
 
 

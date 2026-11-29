@@ -4,8 +4,8 @@ Vercel also runs collectstatic automatically, but doing it here makes local
 `python build.py` behave the same way. Locally (no DATABASE_URL) migrations are
 skipped so this never tries to write a SQLite file during a build.
 
-Two builds can overlap on the same Postgres database. A transaction-scoped
-advisory lock serialises `migrate` so parallel deployments cannot race.
+Two builds can overlap on the same Postgres database. A session-level advisory
+lock serialises `migrate` so parallel deployments cannot race.
 """
 import os
 
