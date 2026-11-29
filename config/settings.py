@@ -140,15 +140,22 @@ REST_FRAMEWORK = {
 FRONTEND_ORIGIN = "https://round-flower-0b9a.safdar-isl08.workers.dev"
 
 _cors = [o.strip().rstrip("/") for o in os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
-if ON_VERCEL and "https://*.pages.dev" not in _cors:
-    # Cloudflare Pages Git deployments get a new *.pages.dev URL. Always keep
-    # this wildcard, even if CORS_ALLOWED_ORIGINS overrides the defaults.
-    _cors.append("https://*.pages.dev")
 if FRONTEND_ORIGIN not in _cors:
     _cors.append(FRONTEND_ORIGIN)
 CORS_ALLOWED_ORIGINS = _cors
-CORS_ALLOW_ALL_ORIGINS = not CORS_ALLOWED_ORIGINS and DEBUG
+
+# django-cors-headers does not support wildcards in CORS_ALLOWED_ORIGINS.
+# Use a regex for Cloudflare Pages Git deployments (new *.pages.dev URLs).
+_regexes = [r.strip() for r in os.environ.get("CORS_ALLOWED_ORIGIN_REGEXES", "").split(",") if r.strip()]
+if ON_VERCEL:
+    _pages_regex = r"^https://[a-z0-9-]+\.pages\.dev$"
+    if _pages_regex not in _regexes:
+        _regexes.append(_pages_regex)
+CORS_ALLOWED_ORIGIN_REGEXES = _regexes
+
+CORS_ALLOW_ALL_ORIGINS = not (CORS_ALLOWED_ORIGINS or CORS_ALLOWED_ORIGIN_REGEXES) and DEBUG
 CSRF_TRUSTED_ORIGINS = list(CORS_ALLOWED_ORIGINS) + [
+    "https://*.pages.dev",
     "https://*.vercel.app",
     BACKEND_ORIGIN,
     PREVIEW_ORIGIN,
