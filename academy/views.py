@@ -74,6 +74,7 @@ from .serializers import (
     TeacherProfileSerializer,
     UserSerializer,
 )
+from . import package_policy as policy
 from .views_auth import notify, notify_admins
 
 
@@ -261,7 +262,7 @@ def package_snapshot(pkg):
             "weekday": s.weekday,
             "startTime": s.start_time or "",
             "durationMin": s.duration_min or pkg.duration_min or 30,
-            "teacherUid": uid_of_id(s.teacher_id),
+            "teacherUid": ("u-%d" % s.teacher_id) if s.teacher_id else "",
             "teacherName": s.teacher_name or (s.teacher.name if s.teacher_id else ""),
         })
     return {
@@ -330,7 +331,7 @@ def fixed_package_slots(pkg):
         slots.append({
             "id": "PS-%d" % s.id, "label": s.label or "", "weekday": s.weekday,
             "startTime": s.start_time or "", "durationMin": s.duration_min or pkg.duration_min or 30,
-            "teacherUid": uid_of_id(s.teacher_id),
+            "teacherUid": ("u-%d" % s.teacher_id) if s.teacher_id else "",
             "teacherName": s.teacher_name or (s.teacher.name if s.teacher_id else ""),
             "teacherId": s.teacher_id, "teacher": s.teacher,
         })
@@ -347,7 +348,7 @@ def create_package_invoice(adm, pkg, by_name="System", note_extra=""):
     inv = Invoice.objects.create(
         student=adm.user, student_code=adm.code, student_uid=adm.user_id,
         title=title, amount=max(0, int(pkg.price or 0)),
-        due_ts=ms_now() + 7 * 86400000, status="unpaid",
+        due_ts=ms_now() + policy.PAYMENT_GRACE_DAYS * 86400000, status="unpaid",
         note=note[:300], package=pkg, by=(by_name or "System")[:80])
     try:
         s = SiteSettings.load()
@@ -993,6 +994,10 @@ class AdmissionViewSet(viewsets.ModelViewSet):
         return qs
 
     def list(self, request, *args, **kwargs):
+        try:
+            policy.apply_unpaid_enforcement()
+        except Exception:
+            pass
         qs = self.get_queryset()
         total = Admission.objects.count()
         return Response({"ok": True, "regs": AdmissionSerializer(qs, many=True).data, "total": total})
@@ -1333,6 +1338,10 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
 
     def list(self, request, *args, **kwargs):
         self._expire_stale()
+        try:
+            policy.apply_unpaid_enforcement()
+        except Exception:
+            pass
         return Response({
             "ok": True,
             "requests": ClassRequestSerializer(self.get_queryset(), many=True,
@@ -1364,6 +1373,10 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             if not adm:
                 return Response({"error": "no_student"}, status=400)
             code = adm.code
+        blocked = policy.guard_timetable_change(adm)
+        if blocked:
+            return Response({"error": blocked,
+                             "message": "Timetable is locked. You may continue with the same slots or choose new ones after the lock ends."}, status=403)
         existing_open = ClassRequest.objects.filter(
                 admission=adm, status__in=("open", "ready")).order_by("-created_at").first()
         if existing_open:
@@ -1421,6 +1434,8 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 ts = next_weekday_ts(s["weekday"], s["startTime"], s.get("durationMin") or dur)
                 ClassSlot.objects.create(request=cr, start_ts=ts, weekday=s["weekday"], start_time=s["startTime"],
                                          duration_min=s.get("durationMin") or dur, rank=rank)
+            cr.schedule_horizon_days = policy.DEFAULT_LOCK_DAYS
+            cr.save(update_fields=["schedule_horizon_days"])
             notify_admins("availability", "New custom availability request: %s (%s) • %s • %d min • %d day/time slot(s). $50 custom package. Voucher after assignment." % (adm.user.name, adm.code, course, dur, len(custom_slots)))
             reached = 0
             for teacher in active_teachers_for_course(course):
@@ -1442,16 +1457,19 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             adm.custom_slots = []
             adm.course = course
             adm.save(update_fields=["package","package_mode","package_snapshot","custom_slots","course"])
-            inv = Invoice.objects.filter(student=adm.user, student_code=adm.code, package=pkg, status__in=("unpaid","pending_cash","paid")).order_by("-created_at").first()
-            if not inv:
-                inv = create_package_invoice(adm, pkg, by_name=me.name)
+            teachers=[]; seen_teachers=set()
+            for slt in slots_src:
+                if slt.teacher_id and slt.teacher_id not in seen_teachers:
+                    seen_teachers.add(slt.teacher_id); teachers.append(slt.teacher)
+            inv, _ = policy.ensure_invoice(
+                adm, pkg=pkg, marker=("nq-package:%s" % pkg.pk), by_name=me.name,
+                teachers=teachers, notify_users=False)
             cr = ClassRequest.objects.create(
                 student=adm.user, admission=adm, course=course, package=pkg,
                 duration_min=pkg.duration_min or dur, preference=pref, preferred_teacher=named,
                 note=str(d.get("note") or "Fixed package selected.")[:300], package_mode="fixed",
                 package_snapshot=adm.package_snapshot, timetable=adm.package_snapshot.get("slots",[]),
                 status="ready" if slots_src else "open")
-            first_slot_obj=None; first_lesson=None
             for i,slt in enumerate(slots_src[:7]):
                 ts = int((timezone.now()+timedelta(days=1)).timestamp()*1000)+i*86400000
                 try:
@@ -1464,21 +1482,18 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 cslot = ClassSlot.objects.create(request=cr, start_ts=ts, weekday=int(slt.weekday) if slt.weekday is not None else None, start_time=str(slt.start_time or ""), duration_min=slt.duration_min or pkg.duration_min or dur, rank=i+1)
                 if slt.teacher_id:
                     TeacherInterest.objects.get_or_create(slot=cslot, teacher=slt.teacher, defaults={"status":"accepted"})
-                if i==0:
-                    first_slot_obj=cslot
-                    if slt.teacher_id:
-                        lesson=Lesson.objects.create(lesson_type="individual", course=course, teacher=slt.teacher,
-                            teacher_name=slt.teacher_name or slt.teacher.name, student_code=adm.code, student_uid=adm.user_id,
-                            roster=[{"studentId":adm.code,"studentUid":uid_of(adm.user),"name":adm.user.name}],
-                            room="class-temp", seats=2, starts_at=from_ms(ts), duration_min=slt.duration_min or pkg.duration_min or dur,
-                            status="scheduled", note="Fixed package class. Payment required before join.")
-                        lesson.room="class-%d"%lesson.id; lesson.save(); first_lesson=lesson
+            first_slot_obj = cr.slots.order_by("rank","id").first()
             if first_slot_obj:
                 cr.selected_slot=first_slot_obj; cr.student_notified=True
-            if first_lesson:
-                cr.status="scheduled"; cr.assigned_teacher=first_lesson.teacher; cr.lesson=first_lesson; cr.decided_at=timezone.now()
-                adm.teacher=first_lesson.teacher_name; adm.save(update_fields=["teacher"])
             cr.save()
+            policy.apply_lock(adm, cr, pkg, teachers, notify_users=True)
+            lessons = policy.generate_schedule(
+                adm, cr, adm.package_snapshot.get("slots", []),
+                teacher=(teachers[0] if teachers else None), by_name=me.name, notify_users=False)
+            first_lesson = lessons[0] if lessons else None
+            if first_lesson and first_lesson.teacher_id:
+                cr.status="scheduled"; cr.assigned_teacher=first_lesson.teacher; cr.lesson=first_lesson; cr.decided_at=timezone.now()
+                cr.save(update_fields=["status","assigned_teacher","lesson","decided_at"])
             slot_teachers = {s.teacher for s in slots_src if s.teacher_id}
             for t in slot_teachers:
                 notify(t, "fee_wait", "Student %s selected fixed package %s. Fee voucher %s ($%s) waiting for payment." % (adm.user.name, pkg.name, inv.ref, inv.amount))
@@ -1552,6 +1567,9 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def interest(self, request, pk=None):
         cr = self.get_object()
+        blocked = policy.guard_timetable_change(cr.admission, cr)
+        if blocked:
+            return Response({"error": blocked}, status=403)
         me = request.user
         if not TeacherProfile.objects.filter(user=me, active=True).exists():
             return Response({"error": "not_published"}, status=403)
@@ -1598,6 +1616,9 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def confirm_slot(self, request, pk=None):
         cr = self.get_object()
+        blocked = policy.guard_timetable_change(cr.admission, cr)
+        if blocked:
+            return Response({"error": blocked}, status=403)
         me = request.user
         admin = me.role == "admin" or me.is_staff
         if not (admin or cr.student_id == me.id or
@@ -1645,6 +1666,9 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def confirm_teacher(self, request, pk=None):
         cr = self.get_object()
+        blocked = policy.guard_timetable_change(cr.admission, cr)
+        if blocked:
+            return Response({"error": blocked}, status=403)
         me = request.user
         admin = me.role == "admin" or me.is_staff
         if not (admin or cr.student_id == me.id or owns_reg(me, cr.admission.code)):
@@ -1670,20 +1694,23 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             adm = cr.admission
             inv = None
             if cr.package_mode == "custom":
-                existing = Invoice.objects.filter(student=adm.user, student_code=adm.code, status__in=("unpaid","pending_cash","paid"), title__icontains="Custom").order_by("-created_at").first()
-                if not existing or existing.status == "paid":
-                    snap = cr.package_snapshot if isinstance(cr.package_snapshot, dict) else {}
-                    if int(snap.get("price") or 0) != 50:
-                        snap = dict(snap); snap["price"] = 50
-                    from .models import Package as Pkg
-                    temp = Pkg(name=snap.get("name") or "Custom package", price=50, days=snap.get("days") or "Custom schedule", classLen=snap.get("classLen") or "", duration_min=clamp_minutes(snap.get("durationMin") or cr.duration_min, 30), reports=snap.get("reports") or "Custom schedule", support=snap.get("support") or "")
-                    inv = create_package_invoice(adm, temp, by_name=request.user.name, note_extra="Custom package voucher generated after student approved teacher.")
-                    notify_family(cr, "fee_voucher", "Fee voucher %s ($%s) generated for %s. Admin will schedule the class." % (inv.ref, inv.amount, adm.user.name))
+                snap = cr.package_snapshot if isinstance(cr.package_snapshot, dict) else {}
+                if int(snap.get("price") or 0) != 50:
+                    snap = dict(snap); snap["price"] = 50
+                    cr.package_snapshot = snap
+                    cr.save(update_fields=["package_snapshot"])
+                inv, _ = policy.ensure_invoice(
+                    adm, snapshot=snap, marker=("nq-custom:CR-%d" % cr.id), amount=50,
+                    title=("Custom availability - %s" % (adm.course or "Course"))[:120],
+                    by_name=request.user.name,
+                    teachers=([cr.assigned_teacher] if cr.assigned_teacher_id else []),
+                    notify_users=True)
             elif cr.package_mode == "fixed" and cr.package_id:
-                inv = Invoice.objects.filter(student=adm.user, student_code=adm.code, package=cr.package, status__in=("unpaid","pending_cash","paid")).order_by("-created_at").first()
-                if not inv:
-                    inv = create_package_invoice(adm, cr.package, by_name=request.user.name)
-                    notify_family(cr, "fee_voucher", "Fee voucher %s ($%s) generated for %s. Admin will schedule the class." % (inv.ref, inv.amount, adm.user.name))
+                inv, _ = policy.ensure_invoice(
+                    adm, pkg=cr.package, marker=("nq-package:%s" % cr.package_id),
+                    by_name=request.user.name,
+                    teachers=([cr.assigned_teacher] if cr.assigned_teacher_id else []),
+                    notify_users=True)
             if inv and cr.assigned_teacher_id:
                 notify(cr.assigned_teacher, "fee_wait", "Student %s (%s) approved you. Fee voucher %s ($%s) is waiting for payment." % (adm.user.name, adm.code, inv.ref, inv.amount))
             notify_admins("availability", "%s approved proposed teacher for %s (%s). Voucher generated/pending; schedule a slot." % (cr.admission.user.name, cr.course, cr.admission.code))
@@ -1714,6 +1741,9 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def assign(self, request, pk=None):
         cr = self.get_object()
+        blocked = policy.guard_timetable_change(cr.admission, cr)
+        if blocked:
+            return Response({"error": blocked}, status=403)
         if cr.status in ("scheduled", "cancelled", "expired"):
             return Response({"error": "bad_status"}, status=400)
 
@@ -1805,16 +1835,42 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             return Response({"error": "teacher_busy"}, status=400)
 
         adm = cr.admission
-        lesson = Lesson.objects.create(
-            lesson_type="individual", course=cr.course, teacher=teacher,
-            teacher_name=teacher.name, student_code=adm.code,
-            student_uid=adm.user_id, roster=[{
-                "studentId": adm.code, "studentUid": uid_of(adm.user),
-                "name": adm.user.name}],
-            room="class-temp", seats=2, starts_at=start, duration_min=dur,
-            status="scheduled", auto=auto, note=cr.note)
-        lesson.room = "class-%d" % lesson.id
-        lesson.save()
+        if adm:
+            if cr.package_id and adm.package_id != cr.package_id:
+                adm.package = cr.package
+            adm.teacher = teacher.name
+            adm.save()
+        policy.apply_lock(adm, cr, cr.package, [teacher], notify_users=True)
+        if cr.package_mode == "custom":
+            schedule_slots = []
+            for s in cr.slots.all():
+                schedule_slots.append({
+                    "weekday": s.weekday, "startTime": s.start_time,
+                    "durationMin": s.duration_min, "startTs": s.start_ts,
+                    "teacherUid": uid_of(teacher.id),
+                })
+        else:
+            snap = adm.package_snapshot if adm and isinstance(adm.package_snapshot, dict) else {}
+            schedule_slots = snap.get("slots") or cr.timetable or []
+        lessons = policy.generate_schedule(
+            adm, cr, schedule_slots, teacher=teacher,
+            by_name=request.user.name, notify_users=False)
+        lesson = None
+        if lessons:
+            lesson = min(lessons, key=lambda l: abs(((l.starts_at or start) - start).total_seconds()))
+        else:
+            lesson = Lesson.objects.create(
+                lesson_type="individual", course=cr.course, teacher=teacher,
+                teacher_name=teacher.name, student_code=adm.code,
+                student_uid=adm.user_id, roster=[{
+                    "studentId": adm.code, "studentUid": uid_of(adm.user),
+                    "name": adm.user.name}],
+                room="class-temp", seats=2, starts_at=start, duration_min=dur,
+                status="scheduled", auto=auto, note=cr.note,
+                admission=adm, series_key=("CR-%d" % cr.id), series_index=0,
+                source=("fixed_package" if cr.package_id else "custom_availability"))
+            lesson.room = "class-%d" % lesson.id
+            lesson.save()
         cr.status = "scheduled"
         cr.assigned_teacher = teacher
         cr.lesson = lesson
@@ -1822,37 +1878,20 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         cr.save(update_fields=["status", "assigned_teacher", "lesson", "decided_at"])
         inv = None
         if adm:
-            if cr.package_id and adm.package_id != cr.package_id:
-                adm.package = cr.package
-            adm.teacher = teacher.name
-            adm.save()
-            if cr.package_mode == "fixed" and cr.package_id:
-                inv = Invoice.objects.filter(student=adm.user, student_code=adm.code, package=cr.package, status__in=("unpaid","pending_cash","paid")).order_by("-created_at").first()
-                if not inv:
-                    inv = create_package_invoice(adm, cr.package, by_name=request.user.name)
-                    notify_family(cr, "fee_voucher", "Fee voucher %s ($%s) generated for %s. Pay fee to start class." % (inv.ref, inv.amount, adm.user.name))
-            # Custom package: generate voucher after teacher assignment/availability. Fixed $50.
             if cr.package_mode == "custom":
-                existing = Invoice.objects.filter(student=adm.user, student_code=adm.code, status__in=("unpaid","pending_cash","paid"), title__icontains="Custom").order_by("-created_at").first()
-                if not existing or existing.status == "paid":
-                    snap = cr.package_snapshot if isinstance(cr.package_snapshot, dict) else {}
-                    if int(snap.get("price") or 0) != 50:
-                        snap = dict(snap); snap["price"] = 50
-                        cr.package_snapshot = snap
-                        cr.save(update_fields=["package_snapshot"])
-                    from .models import Package as Pkg
-                    slot_labels = []
-                    for s in cr.slots.all()[:7]:
-                        wd = s.weekday
-                        day = WEEKDAY_NAMES[wd] if wd is not None and 0 <= int(wd) <= 6 else ""
-                        st = s.start_time or ""
-                        lbl = (day + " " + st).strip()
-                        if lbl: slot_labels.append(lbl)
-                    days = ", ".join(slot_labels) or (snap.get("days") or "Custom schedule")
-                    temp = Pkg(name=snap.get("name") or "Custom package", price=50, days=days, classLen=snap.get("classLen") or ("%d min / class" % dur), duration_min=clamp_minutes(snap.get("durationMin") or dur, 30), reports=snap.get("reports") or "Custom schedule", support=snap.get("support") or "")
-                    inv = create_package_invoice(adm, temp, by_name=request.user.name, note_extra="Custom package voucher generated after teacher assignment.")
-                    notify_family(cr, "fee_voucher", "Fee voucher %s ($%s) generated for %s after teacher assignment. Please pay to start class." % (inv.ref, inv.amount, adm.user.name))
-                    notify(teacher, "fee_wait", "New student %s (%s) assigned to you. Fee voucher %s ($%s) is waiting for payment." % (adm.user.name, adm.code, inv.ref, inv.amount))
+                snap = cr.package_snapshot if isinstance(cr.package_snapshot, dict) else {}
+                if int(snap.get("price") or 0) != 50:
+                    snap = dict(snap); snap["price"] = 50
+                    cr.package_snapshot = snap
+                    cr.save(update_fields=["package_snapshot"])
+                inv, _ = policy.ensure_invoice(
+                    adm, snapshot=snap, marker=("nq-custom:CR-%d" % cr.id), amount=50,
+                    title=("Custom availability - %s" % (adm.course or "Course"))[:120],
+                    by_name=request.user.name, teachers=[teacher], notify_users=True)
+            elif cr.package_mode == "fixed" and cr.package_id:
+                inv, _ = policy.ensure_invoice(
+                    adm, pkg=cr.package, marker=("nq-package:%s" % cr.package_id),
+                    by_name=request.user.name, teachers=[teacher], notify_users=True)
         notify(teacher, "lesson", "Class assigned to you: %s on %s (%d min)."
                % (cr.course, start, dur))
         msg = "Class scheduled: %s with %s at %s (%d min)." % (cr.course, teacher.name, start, dur)
@@ -1871,6 +1910,9 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
         cr = self.get_object()
+        blocked = policy.guard_timetable_change(cr.admission, cr)
+        if blocked:
+            return Response({"error": blocked}, status=403)
         me = request.user
         admin = me.role == "admin" or me.is_staff
         if not (admin or cr.student_id == me.id or owns_reg(me, cr.admission.code)):
@@ -1972,6 +2014,10 @@ class LessonViewSet(viewsets.ModelViewSet):
         return out
 
     def list(self, request, *args, **kwargs):
+        try:
+            policy.apply_unpaid_enforcement()
+        except Exception:
+            pass
         lessons = list(self.get_queryset())
         now = timezone.now()
         live_ids = {l.id for l in lessons
@@ -2002,6 +2048,9 @@ class LessonViewSet(viewsets.ModelViewSet):
             if not adm:
                 return Response({"error": "bad_student"}, status=400)
             student_uid = adm.user_id
+        blocked = policy.guard_timetable_change(adm)
+        if blocked:
+            return Response({"error": blocked}, status=403)
         try:
             start_ms = int(d.get("startTs") or 0)
         except (TypeError, ValueError):
@@ -2070,6 +2119,9 @@ class LessonViewSet(viewsets.ModelViewSet):
                 return Response({"error": "no_student"}, status=400)
             student_code = adm.code
         adm = reg_owner(student_code)
+        blocked = policy.guard_timetable_change(adm)
+        if blocked:
+            return Response({"error": blocked}, status=403)
         try:
             start_ms = int(d.get("startTs") or 0)
         except (TypeError, ValueError):
@@ -2110,6 +2162,8 @@ class LessonViewSet(viewsets.ModelViewSet):
         if not (request.user.role in ("teacher", "admin") or request.user.is_staff):
             return Response({"error": "forbidden"}, status=403)
         lesson = self.get_object()
+        if policy.lesson_access_blocked(lesson):
+            return Response({"error": "account_terminated"}, status=403)
         override = str(request.data.get("teacher") or "").strip()[:80]
         teacher = None
         if override:
@@ -2180,6 +2234,9 @@ class LessonViewSet(viewsets.ModelViewSet):
         if len(roster) >= (lesson.seats or 30):
             return Response({"error": "group_full"}, status=400)
         adm = reg_owner(student_code)
+        blocked = policy.guard_timetable_change(adm, None)
+        if blocked == "account_terminated":
+            return Response({"error": blocked}, status=403)
         roster.append({"studentId": student_code,
                         "studentUid": ("u-%d" % adm.user_id) if adm else ("u-%d" % me.id),
                         "name": adm.user.name if adm else me.name})
@@ -2245,6 +2302,8 @@ class LessonViewSet(viewsets.ModelViewSet):
         # client-supplied name/studentId/role fields.
         me = request.user
         staff = me.role == "admin" or me.is_staff
+        if policy.lesson_access_blocked(matched) and not staff:
+            return Response({"error": "account_terminated"}, status=403)
         teacher = me.role == "teacher"
         my_codes = set(Admission.objects.filter(
             Q(user=me) | Q(parent=me) | Q(email=me.email)
@@ -2575,6 +2634,13 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         return scoped[:200] if self.action == "list" else scoped
 
     def list(self, request, *args, **kwargs):
+        try:
+            policy.apply_unpaid_enforcement()
+        except Exception:
+            pass
+        return super().list(request, *args, **kwargs)
+
+    def list(self, request, *args, **kwargs):
         return Response({"ok": True, "invoices": InvoiceSerializer(self.get_queryset(), many=True).data})
 
     @action(detail=False, methods=["post"], permission_classes=[IsTeacherOrAdmin])
@@ -2672,6 +2738,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         inv.method = str(request.data.get("method") or inv.method or "cash")[:30]
         inv.by = request.user.name
         inv.save()
+        policy.resume_access(inv)
         notify(inv.student, "fee", "Fee confirmed: %s $%s. You can now start your class." % (inv.title, inv.amount))
         code = inv.student_code
         uid = inv.student_uid or inv.student_id
@@ -2941,6 +3008,10 @@ class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
         return Notification.objects.filter(user=self.request.user)[:50]
 
     def list(self, request, *args, **kwargs):
+        try:
+            policy.apply_unpaid_enforcement()
+        except Exception:
+            pass
         notifs = list(self.get_queryset())
         unread = Notification.objects.filter(user=request.user, read=False).count()
         return Response({"ok": True, "notifications": NotificationSerializer(notifs, many=True).data,

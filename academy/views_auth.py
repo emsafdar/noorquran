@@ -51,6 +51,7 @@ from .models import (
     User,
 )
 from .emailer import EmailDeliveryError, send_password_reset_email
+from . import package_policy as policy
 from .permissions import IsAdmin, IsParentOrStudent, IsTeacherOrAdmin
 from .serializers import (
     AccountRequestSerializer,
@@ -199,7 +200,7 @@ def create_package_invoice(adm, pkg, by_name="System", note_extra=""):
     inv = Invoice.objects.create(
         student=adm.user, student_code=adm.code, student_uid=adm.user_id,
         title=title, amount=max(0, int(pkg.price or 0)),
-        due_ts=ms_now() + 7 * 86400000, status="unpaid",
+        due_ts=ms_now() + policy.PAYMENT_GRACE_DAYS * 86400000, status="unpaid",
         note=note[:300], package=pkg, by=(by_name or "System")[:80])
     try:
         s = SiteSettings.load()
@@ -285,8 +286,19 @@ def setup_admission_package(adm, course_name, package_id=None, custom=False, cus
             duration_min=snap["durationMin"], package_mode="custom",
             package_snapshot=snap, timetable=snap_slots, status="open",
             note="Custom package requested at signup.")
-        for rank, ts in enumerate(ts_slots, 1):
-            ClassSlot.objects.create(request=req, start_ts=ts, duration_min=dur, rank=rank)
+        for rank, s in enumerate(norm_slots, 1):
+            first_ts = None
+            for _slot, _rank, candidate, _offset in policy._slot_times([s], 30):
+                first_ts = candidate
+                break
+            if first_ts is None:
+                first_ts = int(timezone.now().timestamp() * 1000) + rank * 86400000
+            ClassSlot.objects.create(request=req, start_ts=first_ts,
+                                     weekday=s.get("weekday"), start_time=s.get("startTime") or "",
+                                     duration_min=s.get("durationMin") or dur, rank=rank)
+        if not norm_slots:
+            for rank, ts in enumerate(ts_slots, 1):
+                ClassSlot.objects.create(request=req, start_ts=ts, duration_min=dur, rank=rank)
         notify_package_selection(adm, None, "custom")
         if ts_slots:
             from .views import active_teachers_for_course
@@ -304,23 +316,22 @@ def setup_admission_package(adm, course_name, package_id=None, custom=False, cus
     adm.package_snapshot = package_snapshot(pkg)
     adm.custom_slots = []
     adm.save()
-    inv = create_package_invoice(adm, pkg)
     teachers = []
     seen = set()
     for s in slots:
         if s.teacher_id and s.teacher_id not in seen:
             seen.add(s.teacher_id)
             teachers.append(s.teacher)
-    # Fixed package: teacher/timetable is pre-defined; voucher is created now (no admin approval).
-    # Create a ClassRequest for tracking; if first slot has teacher, also create scheduled Lesson (join gated by payment).
+    # Fixed package: fee voucher + exact 30-day timetable are created immediately.
+    inv, _ = policy.ensure_invoice(
+        adm, pkg=pkg, marker=("nq-package:%s" % pkg.pk), by_name="System",
+        teachers=teachers, notify_users=False)
     req = ClassRequest.objects.create(
         student=adm.user, admission=adm, course=adm.course, package=pkg,
         duration_min=pkg.duration_min or 30, package_mode="fixed",
         package_snapshot=adm.package_snapshot,
         timetable=adm.package_snapshot.get("slots", []), status="ready" if slots else "open",
         note="Fixed package selected at signup. Fee voucher generated.")
-    first_slot_obj = None
-    first_lesson = None
     for i, s in enumerate(slots[:7]):
         ts = int((timezone.now() + timedelta(days=1)).timestamp() * 1000) + i * 86400000
         try:
@@ -334,35 +345,28 @@ def setup_admission_package(adm, course_name, package_id=None, custom=False, cus
             ts = int(dt.timestamp() * 1000)
         except Exception:
             pass
-        cslot = ClassSlot.objects.create(request=req, start_ts=ts, duration_min=s.duration_min or pkg.duration_min or 30, rank=i)
+        cslot = ClassSlot.objects.create(request=req, start_ts=ts, weekday=int(s.weekday),
+                                         start_time=s.start_time or "",
+                                         duration_min=s.duration_min or pkg.duration_min or 30,
+                                         rank=i + 1)
         if s.teacher_id:
             from .models import TeacherInterest
             TeacherInterest.objects.get_or_create(slot=cslot, teacher=s.teacher, defaults={"status": "accepted"})
-        if i == 0:
-            first_slot_obj = cslot
-            if s.teacher_id:
-                start = datetime.fromtimestamp(ts / 1000, tz=timezone.get_current_timezone())
-                lesson = Lesson.objects.create(
-                    lesson_type="individual", course=adm.course, teacher=s.teacher,
-                    teacher_name=s.teacher_name or s.teacher.name, student_code=adm.code,
-                    student_uid=adm.user_id, roster=[{"studentId": adm.code, "studentUid": ("u-%d" % adm.user_id), "name": adm.user.name}],
-                    room="class-temp", seats=2, starts_at=start,
-                    duration_min=s.duration_min or pkg.duration_min or 30,
-                    status="scheduled", note="Fixed package class. Payment required before join.")
-                lesson.room = "class-%d" % lesson.id
-                lesson.save()
-                first_lesson = lesson
+    first_slot_obj = req.slots.order_by("rank", "id").first()
     if first_slot_obj:
         req.selected_slot = first_slot_obj
         req.student_notified = True
-    if first_lesson:
+    req.save()
+    policy.apply_lock(adm, req, pkg, teachers, notify_users=True)
+    lessons = policy.generate_schedule(
+        adm, req, adm.package_snapshot.get("slots", []),
+        teacher=(teachers[0] if teachers else None), by_name="System", notify_users=False)
+    first_lesson = lessons[0] if lessons else None
+    if first_lesson and first_lesson.teacher_id:
         req.status = "scheduled"
         req.assigned_teacher = first_lesson.teacher
-        req.lesson = first_lesson
         req.decided_at = timezone.now()
-        adm.teacher = first_lesson.teacher_name
-        adm.save(update_fields=["teacher"])
-    req.save()
+        req.save(update_fields=["status", "assigned_teacher", "lesson", "decided_at"])
     notify_package_selection(adm, pkg, "fixed", inv=inv, teachers=teachers)
     return {"admission": adm, "request": req, "invoice": inv, "teachers": teachers, "lesson": first_lesson}, None
 
@@ -604,6 +608,10 @@ class LoginView(APIView):
             return Response(
                 {"error": "pending_approval" if user.role == "teacher" else "disabled"},
                 status=403)
+        try:
+            policy.apply_unpaid_enforcement()
+        except Exception:
+            pass
         token, _ = Token.objects.get_or_create(user=user)
         return Response({"ok": True, "token": token.key, "user": UserSerializer(user).data})
 

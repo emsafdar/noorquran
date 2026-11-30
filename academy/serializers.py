@@ -1,5 +1,6 @@
 """JSON shapes mirror the previous server's records (u-/L-/NQ- ids etc.)
 so the existing frontend works unchanged through the API adapter."""
+from django.utils import timezone
 from rest_framework import serializers
 
 from .models import (
@@ -165,7 +166,8 @@ class PackageSerializer(serializers.ModelSerializer):
     class Meta:
         model = Package
         fields = ["slug", "name", "course", "price", "days", "class_len", "duration_min",
-                  "subjects", "reports", "support", "popular", "active", "slots"]
+                  "subjects", "reports", "support", "popular", "active", "lock_period_days",
+                  "slots"]
 
     def to_internal_value(self, data):
         data = dict(data)
@@ -173,6 +175,8 @@ class PackageSerializer(serializers.ModelSerializer):
             data["class_len"] = data.pop("classLen")
         if "durationMin" in data:
             data["duration_min"] = data.pop("durationMin")
+        if "lockPeriodDays" in data and "lock_period_days" not in data:
+            data["lock_period_days"] = data.pop("lockPeriodDays")
         course = data.get("course")
         if isinstance(course, str):
             data["course"] = course.strip()
@@ -185,6 +189,7 @@ class PackageSerializer(serializers.ModelSerializer):
         data["courseName"] = obj.course.name if obj.course_id else ""
         data["classLen"] = data.pop("class_len")
         data["durationMin"] = data.pop("duration_min")
+        data["lockPeriodDays"] = data.pop("lock_period_days")
         data["slots"] = PackageSlotSerializer(obj.slots.all().order_by("order", "id"), many=True).data
         return data
 
@@ -406,6 +411,10 @@ class AdmissionSerializer(serializers.ModelSerializer):
             "teacher": obj.teacher,
             "slot": obj.slot,
             "paid": obj.paid,
+            "accessStatus": obj.access_status,
+            "lockStartedTs": ms(obj.lock_started_at),
+            "lockUntilTs": ms(obj.lock_until),
+            "lockDays": int(getattr(obj.package, "lock_period_days", 0) or 30),
             "ts": ms(obj.created_at),
             "uid": uid_of_id(obj.user_id),
             "parentUid": uid_of_id(obj.parent_id),
@@ -531,6 +540,8 @@ class ClassRequestSerializer(serializers.ModelSerializer):
         selected = "S-%d" % obj.selected_slot_id if obj.selected_slot_id else ""
         snap = obj.package_snapshot if isinstance(obj.package_snapshot, dict) else {}
         assigned_teacher_name = obj.assigned_teacher.name if obj.assigned_teacher_id else ""
+        locked = bool(obj.lock_until and obj.lock_until > timezone.now())
+        terminated = getattr(obj.admission, "access_status", "active") == "terminated"
         out = {
             "id": "CR-%d" % obj.id,
             "studentId": obj.admission.code,
@@ -556,11 +567,17 @@ class ClassRequestSerializer(serializers.ModelSerializer):
             "createdTs": ms(obj.created_at),
             "expiresTs": ms(obj.expires_at),
             "decidedTs": ms(obj.decided_at),
-            "canConfirm": bool(not admin and obj.status == "open" and
+            "lockUntilTs": ms(obj.lock_until),
+            "scheduleHorizonDays": int(obj.schedule_horizon_days or 30),
+            "scheduleGeneratedUntilTs": ms(obj.schedule_generated_until),
+            "locked": locked,
+            "terminated": terminated,
+            "canEditSchedule": bool(not locked and not terminated),
+            "canConfirm": bool(not locked and not terminated and not admin and obj.status == "open" and
                                any(s["teacherAvailable"] for s in slots)),
-            "canAssign": bool(admin and obj.status in ("open", "ready", "awaiting_student_slot", "awaiting_student_approval")),
-            "canConfirmTeacher": bool(not admin and obj.status == "awaiting_student_approval"),
-            "canSelectTeacherSlot": bool(not admin and obj.status == "awaiting_student_slot"),
+            "canAssign": bool(not locked and not terminated and admin and obj.status in ("open", "ready", "awaiting_student_slot", "awaiting_student_approval")),
+            "canConfirmTeacher": bool(not locked and not terminated and not admin and obj.status == "awaiting_student_approval"),
+            "canSelectTeacherSlot": bool(not locked and not terminated and not admin and obj.status == "awaiting_student_slot"),
         }
         if admin:
             from .models import TeacherProfile as TP
@@ -641,6 +658,9 @@ class LessonSerializer(serializers.ModelSerializer):
             "note": obj.note or "",
             "auto": bool(obj.auto),
             "trialBooking": obj.trial_booking or "",
+            "source": obj.source or "",
+            "seriesKey": obj.series_key or "",
+            "seriesIndex": obj.series_index or 0,
             "live": bool(self.context.get("live_ids") and obj.id in self.context["live_ids"]),
         }
 

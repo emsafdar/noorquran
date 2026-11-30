@@ -133,6 +133,7 @@ class Package(models.Model):
     support = models.CharField(max_length=200, blank=True, default="")
     popular = models.BooleanField(default=False)
     active = models.BooleanField(default=True)
+    lock_period_days = models.PositiveIntegerField(default=30)
 
     def save(self, *args, **kwargs):
         if not self.slug:
@@ -282,6 +283,17 @@ class Admission(models.Model):
     age = models.CharField(max_length=10, blank=True, default="")
     gender = models.CharField(max_length=16, blank=True, default="")
     paid = models.BooleanField(default=False)
+    ACCESS_STATUS_CHOICES = [
+        ("active", "Active"),
+        ("suspended", "Suspended"),
+        ("terminated", "Terminated - unpaid fee"),
+    ]
+    access_status = models.CharField(max_length=12, choices=ACCESS_STATUS_CHOICES, default="active")
+    lock_started_at = models.DateTimeField(null=True, blank=True)
+    lock_until = models.DateTimeField(null=True, blank=True)
+    suspended_at = models.DateTimeField(null=True, blank=True)
+    terminated_at = models.DateTimeField(null=True, blank=True)
+    access_notice_key = models.CharField(max_length=16, blank=True, default="")
     # Progress tracking (Sabaq / Sabqi / Manzil + attendance + notes)
     sabaq = models.CharField(max_length=200, blank=True, default="")
     sabqi = models.CharField(max_length=200, blank=True, default="")
@@ -364,6 +376,11 @@ class Lesson(models.Model):
     auto = models.BooleanField(default=False)
     note = models.CharField(max_length=300, blank=True, default="")
     trial_booking = models.CharField(max_length=16, blank=True, default="")
+    admission = models.ForeignKey(
+        Admission, null=True, blank=True, on_delete=models.SET_NULL, related_name="lessons")
+    series_key = models.CharField(max_length=64, blank=True, default="")
+    series_index = models.PositiveIntegerField(default=0)
+    source = models.CharField(max_length=20, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -414,6 +431,10 @@ class ClassRequest(models.Model):
     expires_at = models.DateTimeField(null=True, blank=True)
     decided_at = models.DateTimeField(null=True, blank=True)
     rejected_teachers = models.JSONField(default=list, blank=True)
+    lock_until = models.DateTimeField(null=True, blank=True)
+    schedule_horizon_days = models.PositiveIntegerField(default=30)
+    schedule_generated_until = models.DateTimeField(null=True, blank=True)
+    lock_notified = models.BooleanField(default=False)
 
     class Meta:
         ordering = ["-created_at"]

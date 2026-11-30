@@ -8,6 +8,7 @@ from datetime import timedelta
 from django.db.models import Q
 from django.utils import timezone
 
+from . import package_policy as policy
 from .models import Admission, Lesson
 
 
@@ -79,6 +80,9 @@ def user_can_join_lesson(user, lesson):
         return False
     if user.role == "admin" or user.is_staff:
         return True
+    # A terminated fee state stops teaching on both sides of the classroom.
+    if policy.lesson_access_blocked(lesson):
+        return False
     if user.role == "teacher":
         name = user.name
         try:

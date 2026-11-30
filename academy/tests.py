@@ -15,8 +15,9 @@ from rest_framework.test import APIClient
 
 from .models import (
     AccountRequest, Admission, Cert, ClassRequest, ClassSlot, Course, Invoice, Lesson,
-    Notification, Package, TeacherInterest, TeacherProfile, User,
+    Notification, Package, PackageSlot, TeacherInterest, TeacherProfile, User,
 )
+from .access import user_can_join_lesson
 from .routing import websocket_urlpatterns
 
 
@@ -715,3 +716,90 @@ class ClassroomWebsocketTests(TransactionTestCase):
             connected, _ = await comm.connect()
             self.assertFalse(connected)
         async_to_sync(run)()
+
+
+class PackageLockAndFeeTests(TestCase):
+    def setUp(self):
+        self.admin = make_user("lock-admin@example.com", "admin", "Admin", is_staff=True)
+        self.teacher = make_user("lock-teacher@example.com", "teacher", "Lock Teacher")
+        self.parent = make_user("lock-parent@example.com", "parent", "Lock Parent")
+        self.student = make_user("lock-student@example.com", "student", "Lock Child",
+                                 parent=self.parent)
+        self.course = Course.objects.create(name="Tajweed Lock")
+        self.profile = TeacherProfile.objects.create(user=self.teacher, active=True)
+        self.profile.courses.set([self.course])
+        self.pkg = Package.objects.create(
+            name="Lock Package", slug="lock-package", price=30, duration_min=30,
+            lock_period_days=45)
+        PackageSlot.objects.create(
+            package=self.pkg, teacher=self.teacher, weekday=0,
+            start_time="17:00", duration_min=30, order=1)
+        self.adm = Admission.objects.create(
+            user=self.student, parent=self.parent, course=self.course.name,
+            package=self.pkg)
+        self.parent_client = APIClient()
+        self.parent_client.force_authenticate(self.parent)
+        self.admin_client = APIClient()
+        self.admin_client.force_authenticate(self.admin)
+
+    def select_package(self):
+        return self.parent_client.post("/api/class_requests/", {
+            "studentId": self.adm.code, "package": self.pkg.slug,
+        }, format="json")
+
+    def test_fixed_package_creates_invoice_lock_and_recurring_lessons(self):
+        res = self.select_package()
+        self.assertEqual(res.status_code, 201)
+        self.assertTrue(res.json().get("invoice"))
+        cr = ClassRequest.objects.get(pk=res.json()["request"]["id"].split("-")[1])
+        self.adm.refresh_from_db()
+        self.assertIsNotNone(self.adm.lock_until)
+        self.assertGreater((self.adm.lock_until - timezone.now()).days, 43)
+        self.assertTrue(cr.lock_notified)
+        self.assertEqual(cr.schedule_horizon_days, 45)
+        self.assertTrue(res.json()["request"]["locked"])
+        self.assertFalse(res.json()["request"]["canEditSchedule"])
+        lessons = Lesson.objects.filter(series_key="CR-%d" % cr.id)
+        self.assertGreaterEqual(lessons.count(), 4)
+        self.assertTrue(all(x.room.startswith("class-") for x in lessons))
+        self.assertTrue(Notification.objects.filter(
+            user=self.student, kind="schedule_locked").exists())
+        self.assertTrue(Notification.objects.filter(
+            user=self.teacher, kind="schedule_locked").exists())
+        self.assertTrue(Notification.objects.filter(
+            user=self.student, kind="fee_voucher").exists())
+
+    def test_locked_timetable_rejects_a_new_schedule_request(self):
+        self.assertEqual(self.select_package().status_code, 201)
+        res = self.parent_client.post("/api/class_requests/", {
+            "studentId": self.adm.code, "package": self.pkg.slug,
+        }, format="json")
+        self.assertEqual(res.status_code, 403)
+        self.assertEqual(res.json()["error"], "schedule_locked")
+
+    def test_unpaid_fee_terminates_classes_and_payment_resumes_teaching(self):
+        self.assertEqual(self.select_package().status_code, 201)
+        inv = Invoice.objects.filter(student_code=self.adm.code).first()
+        self.assertIsNotNone(inv)
+        lesson = Lesson.objects.filter(series_key__startswith="CR-").first()
+        self.assertIsNotNone(lesson)
+        self.assertTrue(user_can_join_lesson(self.teacher, lesson))
+
+        Invoice.objects.filter(pk=inv.pk).update(
+            created_at=timezone.now() - timedelta(days=4))
+        self.parent_client.get("/api/lessons/")  # lazy enforcement
+        self.adm.refresh_from_db()
+        self.assertEqual(self.adm.access_status, "terminated")
+        self.assertFalse(user_can_join_lesson(self.teacher, lesson))
+        self.assertTrue(Notification.objects.filter(
+            user=self.teacher, kind="access_terminated").exists())
+
+        res = self.admin_client.post("/api/invoices/%s/pay/" % inv.ref,
+                                     {"method": "cash"}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.adm.refresh_from_db()
+        self.assertEqual(self.adm.access_status, "active")
+        self.assertTrue(self.adm.paid)
+        self.assertTrue(user_can_join_lesson(self.teacher, lesson))
+        self.assertTrue(Notification.objects.filter(
+            user=self.teacher, kind="access_restored").exists())
