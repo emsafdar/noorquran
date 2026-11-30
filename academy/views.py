@@ -300,23 +300,20 @@ WEEKDAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 
 def normalize_custom_slots(raw, default_duration=30):
+    """Group custom availability into at most three recurring times.
+
+    Days and times are independent: choosing Mon+Tue and 16:00/17:00 means two
+    time options, each repeating on both days. Older clients sent one row per
+    day/time combination; those rows are merged by time here too.
+    """
     if not isinstance(raw, list):
         return []
-    out = []
-    seen = set()
-    # Up to 3 preferred times across 7 weekdays = 21 day/time combinations.
+    groups = []
+    index = {}
     for item in raw[:21]:
         if not isinstance(item, dict):
             continue
         start_time = str(item.get("startTime") or item.get("time") or "").strip()[:16]
-        weekday = item.get("weekday")
-        try:
-            weekday = int(weekday)
-        except (TypeError, ValueError):
-            weekday = None
-        if weekday is None or not (0 <= weekday <= 6):
-            continue
-        # normalize HH:MM
         try:
             hh, mm = [int(x) for x in start_time.split(":", 1)]
             if not (0 <= hh <= 23 and 0 <= mm <= 59):
@@ -324,14 +321,41 @@ def normalize_custom_slots(raw, default_duration=30):
             start_time = "%02d:%02d" % (hh, mm)
         except Exception:
             continue
-        dur = clamp_minutes(item.get("durationMin") or item.get("durMin") or default_duration, default_duration)
-        key = (weekday, start_time, dur)
-        if key in seen:
+        dur = clamp_minutes(item.get("durationMin") or item.get("durMin") or default_duration,
+                            default_duration)
+        values = item.get("weekdays")
+        if not isinstance(values, (list, tuple)):
+            values = [item.get("weekday")]
+        group_key = (start_time, dur)
+        group = index.get(group_key)
+        if group is None:
+            if len(groups) >= 3:
+                continue
+            group = {"startTime": start_time, "durationMin": dur, "weekdays": []}
+            index[group_key] = group
+            groups.append(group)
+        for value in values:
+            try:
+                weekday = int(value)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= weekday <= 6 and weekday not in group["weekdays"]:
+                group["weekdays"].append(weekday)
+    out = []
+    for group in groups:
+        weekdays = sorted(group["weekdays"])
+        if not weekdays:
             continue
-        seen.add(key)
-        label = str(item.get("label") or "").strip()[:120] or ("%s %s" % (WEEKDAY_NAMES[weekday], start_time))
-        out.append({"id": "CS-%d" % (len(out) + 1), "label": label, "weekday": weekday,
-                    "weekdayLabel": WEEKDAY_NAMES[weekday], "startTime": start_time, "durationMin": dur})
+        day_label = ", ".join(WEEKDAY_NAMES[value] for value in weekdays)
+        out.append({
+            "id": "CS-%d" % (len(out) + 1),
+            "label": "%s %s" % (day_label, group["startTime"]),
+            "weekdays": weekdays,
+            "weekday": weekdays[0],
+            "weekdayLabel": day_label,
+            "startTime": group["startTime"],
+            "durationMin": group["durationMin"],
+        })
     return out
 
 
@@ -1406,7 +1430,7 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 if not adm:
                     return Response({"error": "no_student"}, status=400)
                 code = adm.code
-        blocked = policy.guard_timetable_change(adm)
+        blocked = policy.guard_timetable_change(adm, None, request.user)
         if blocked:
             return Response({"error": blocked,
                              "message": "Timetable is locked for this course. You may continue with the same slots or choose new ones after the lock ends."}, status=403)
@@ -1468,14 +1492,16 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 expires_at=timezone.now() + timedelta(days=14))
             for rank, s in enumerate(custom_slots, 1):
                 ts = next_weekday_ts(s["weekday"], s["startTime"], s.get("durationMin") or dur)
-                ClassSlot.objects.create(request=cr, start_ts=ts, weekday=s["weekday"], start_time=s["startTime"],
+                ClassSlot.objects.create(request=cr, start_ts=ts, weekday=s["weekday"],
+                                         weekdays=s.get("weekdays") or [s["weekday"]],
+                                         start_time=s["startTime"],
                                          duration_min=s.get("durationMin") or dur, rank=rank)
             cr.schedule_horizon_days = policy.DEFAULT_LOCK_DAYS
             cr.save(update_fields=["schedule_horizon_days"])
-            notify_admins("availability", "New custom availability request: %s (%s) • %s • %d min • %d day/time slot(s). $%d custom package. Voucher after assignment." % (adm.user.name, adm.code, course, dur, len(custom_slots), custom_price))
+            notify_admins("availability", "New custom availability request: %s (%s) • %s • %d min • %d preferred time(s) on %s. $%d custom package. Voucher after assignment." % (adm.user.name, adm.code, course, dur, len(custom_slots), custom_slots[0]["weekdayLabel"], custom_price))
             reached = 0
             for teacher in active_teachers_for_course(course):
-                notify(teacher, "availability", "Student availability request: %s (%s) • %s • %d min • %d day/time slot(s). Open Availability and select slots you can teach." % (adm.user.name, adm.code, course, dur, len(custom_slots)))
+                notify(teacher, "availability", "Student availability request: %s (%s) • %s • %d min • %d preferred time(s) on %s. Open Availability and select one time you can teach." % (adm.user.name, adm.code, course, dur, len(custom_slots), custom_slots[0]["weekdayLabel"]))
                 reached += 1
             if not reached:
                 notify_admins("availability", "No published teacher for %s — assign one before confirming." % course)
@@ -1604,10 +1630,10 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def interest(self, request, pk=None):
         cr = self.get_object()
-        blocked = policy.guard_timetable_change(cr.admission, cr)
+        me = request.user
+        blocked = policy.guard_timetable_change(cr.admission, cr, me)
         if blocked:
             return Response({"error": blocked}, status=403)
-        me = request.user
         if not TeacherProfile.objects.filter(user=me, active=True).exists():
             return Response({"error": "not_published"}, status=403)
         if cr.status != "open":
@@ -1653,10 +1679,10 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def confirm_slot(self, request, pk=None):
         cr = self.get_object()
-        blocked = policy.guard_timetable_change(cr.admission, cr)
+        me = request.user
+        blocked = policy.guard_timetable_change(cr.admission, cr, me)
         if blocked:
             return Response({"error": blocked}, status=403)
-        me = request.user
         admin = me.role == "admin" or me.is_staff
         if not (admin or cr.student_id == me.id or
                 owns_reg(me, cr.admission.code)):
@@ -1703,10 +1729,10 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def confirm_teacher(self, request, pk=None):
         cr = self.get_object()
-        blocked = policy.guard_timetable_change(cr.admission, cr)
+        me = request.user
+        blocked = policy.guard_timetable_change(cr.admission, cr, me)
         if blocked:
             return Response({"error": blocked}, status=403)
-        me = request.user
         admin = me.role == "admin" or me.is_staff
         if not (admin or cr.student_id == me.id or owns_reg(me, cr.admission.code)):
             return Response({"error": "forbidden"}, status=403)
@@ -1751,19 +1777,24 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                     notify_users=True)
             if cr.assigned_teacher_id:
                 policy.apply_lock(adm, cr, cr.package, [cr.assigned_teacher], notify_users=True)
-                # Keep the approved recurring days visible as upcoming classes;
-                # the selected-slot list itself is no longer shown to family.
+                # Only the one approved time repeats on every selected day;
+                # the other offered times are options, not separate classes.
+                chosen = ([cr.selected_slot] if cr.selected_slot_id else
+                          list(cr.slots.order_by("rank", "id")[:1]))
                 approved_slots = [{
-                    "weekday": s.weekday, "startTime": s.start_time,
+                    "weekday": s.weekday,
+                    "weekdays": list(s.weekdays or ([s.weekday] if s.weekday is not None else [])),
+                    "startTime": s.start_time,
                     "durationMin": s.duration_min, "startTs": s.start_ts,
                     "teacherUid": ("u-%d" % cr.assigned_teacher_id),
-                } for s in cr.slots.all()]
+                } for s in chosen if s]
+                cr.timetable = approved_slots
                 policy.generate_schedule(
                     adm, cr, approved_slots, teacher=cr.assigned_teacher,
                     by_name=request.user.name, notify_users=True)
                 cr.status = "scheduled"
                 cr.decided_at = timezone.now()
-                cr.save(update_fields=["status", "lesson", "decided_at"])
+                cr.save(update_fields=["status", "lesson", "decided_at", "timetable"])
                 policy.purge_scheduling_slots(cr)
             if inv and cr.assigned_teacher_id:
                 notify(cr.assigned_teacher, "fee_wait", "Student %s (%s) approved you. Fee voucher %s ($%s) is waiting for payment." % (adm.user.name, adm.code, inv.ref, inv.amount))
@@ -1795,7 +1826,7 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def assign(self, request, pk=None):
         cr = self.get_object()
-        blocked = policy.guard_timetable_change(cr.admission, cr)
+        blocked = policy.guard_timetable_change(cr.admission, cr, request.user)
         if blocked:
             return Response({"error": blocked}, status=403)
         if cr.status in ("scheduled", "cancelled", "expired"):
@@ -1896,13 +1927,22 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             adm.save()
         policy.apply_lock(adm, cr, cr.package, [teacher], notify_users=True)
         if cr.package_mode == "custom":
+            # Days and times are independent: one chosen time repeats on all
+            # selected days. The other offered times are only alternatives.
+            chosen = [slot] if slot else list(cr.slots.order_by("rank", "id")[:1])
             schedule_slots = []
-            for s in cr.slots.all():
+            for s in chosen:
+                if not s:
+                    continue
                 schedule_slots.append({
-                    "weekday": s.weekday, "startTime": s.start_time,
+                    "weekday": s.weekday,
+                    "weekdays": list(s.weekdays or ([s.weekday] if s.weekday is not None else [])),
+                    "startTime": s.start_time,
                     "durationMin": s.duration_min, "startTs": s.start_ts,
-                    "teacherUid": uid_of(teacher.id),
+                    "teacherUid": uid_of(teacher),
                 })
+            cr.timetable = schedule_slots
+            cr.save(update_fields=["timetable"])
         else:
             snap = adm.package_snapshot if adm and isinstance(adm.package_snapshot, dict) else {}
             schedule_slots = snap.get("slots") or cr.timetable or []
@@ -1968,12 +2008,11 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         cr = self.get_object()
         me = request.user
         admin = me.role == "admin" or me.is_staff
-        # Staff can cancel a locked request; families cannot use cancel to edit
-        # around the timetable lock.
-        if not admin:
-            blocked = policy.guard_timetable_change(cr.admission, cr)
-            if blocked:
-                return Response({"error": blocked}, status=403)
+        # Staff can cancel/reschedule a locked request; families cannot use
+        # cancel to edit around the timetable lock.
+        blocked = policy.guard_timetable_change(cr.admission, cr, me)
+        if blocked:
+            return Response({"error": blocked}, status=403)
         if not (admin or cr.student_id == me.id or owns_reg(me, cr.admission.code)):
             return Response({"error": "forbidden"}, status=403)
         if cr.status in ("scheduled", "cancelled", "expired"):
@@ -2114,7 +2153,7 @@ class LessonViewSet(viewsets.ModelViewSet):
             if not adm:
                 return Response({"error": "bad_student"}, status=400)
             student_uid = adm.user_id
-        blocked = policy.guard_timetable_change(adm)
+        blocked = policy.guard_timetable_change(adm, None, me)
         if blocked:
             return Response({"error": blocked}, status=403)
         try:
@@ -2185,7 +2224,7 @@ class LessonViewSet(viewsets.ModelViewSet):
                 return Response({"error": "no_student"}, status=400)
             student_code = adm.code
         adm = reg_owner(student_code)
-        blocked = policy.guard_timetable_change(adm)
+        blocked = policy.guard_timetable_change(adm, None, me)
         if blocked:
             return Response({"error": blocked}, status=403)
         try:
@@ -2345,7 +2384,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         if len(roster) >= (lesson.seats or 30):
             return Response({"error": "group_full"}, status=400)
         adm = reg_owner(student_code)
-        blocked = policy.guard_timetable_change(adm, None)
+        blocked = policy.guard_timetable_change(adm, None, me)
         if blocked == "account_terminated":
             return Response({"error": blocked}, status=403)
         roster.append({"studentId": student_code,

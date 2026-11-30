@@ -503,14 +503,25 @@ class ClassRequestSerializer(serializers.ModelSerializer):
         for slot in obj.slots.all():
             interests = list(slot.interests.select_related("teacher"))
             wd = slot.weekday if slot.weekday is not None and 0 <= int(slot.weekday) <= 6 else None
-            day_label = weekday_names[wd] if wd is not None else ""
+            weekdays = []
+            for value in (getattr(slot, "weekdays", None) or []):
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= value <= 6 and value not in weekdays:
+                    weekdays.append(value)
+            if not weekdays and wd is not None:
+                weekdays = [wd]
+            day_label = ", ".join(weekday_names[value] for value in weekdays)
             time_label = slot.start_time or ""
-            recurring = bool(wd is not None and time_label)
+            recurring = bool(weekdays and time_label)
             label = (day_label + (" " + time_label if time_label else "")).strip() or ("timeslot%d" % slot.rank)
             row = {
                 "id": "S-%d" % slot.id,
                 "startTs": slot.start_ts,
                 "weekday": wd,
+                "weekdays": weekdays,
                 "weekdayLabel": day_label,
                 "startTime": time_label,
                 "durationMin": slot.duration_min,
@@ -538,8 +549,15 @@ class ClassRequestSerializer(serializers.ModelSerializer):
                     tm["slotLabels"].append(label)
             slots.append(row)
         assigned_teacher_name = obj.assigned_teacher.name if obj.assigned_teacher_id else ""
+        lesson_status = ""
+        if obj.lesson_id:
+            try:
+                lesson_status = str(obj.lesson.status or "")
+            except Exception:
+                lesson_status = ""
         finalized = bool(obj.assigned_teacher_id and obj.lesson_id and
-                         obj.status in ("scheduled", "ready"))
+                         obj.status in ("scheduled", "ready") and
+                         lesson_status.lower() not in ("cancelled", "canceled", "ended"))
         if finalized:
             # Availability slots are scheduling-only. Once a real teacher and
             # lesson exist, only the published timetable should be exposed.
@@ -557,16 +575,31 @@ class ClassRequestSerializer(serializers.ModelSerializer):
                 wd = None
             if wd is not None and not 0 <= wd <= 6:
                 wd = None
+            weekdays = []
+            for value in (raw.get("weekdays") or []):
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= value <= 6 and value not in weekdays:
+                    weekdays.append(value)
+            if not weekdays and wd is not None:
+                weekdays = [wd]
             timetable.append({
                 "id": raw.get("id") or ("T-%d" % (i + 1)),
                 "label": raw.get("label") or "",
                 "weekday": wd,
-                "weekdayLabel": weekday_names[wd] if wd is not None else "",
+                "weekdays": weekdays,
+                "weekdayLabel": ", ".join(weekday_names[value] for value in weekdays),
                 "startTime": str(raw.get("startTime") or raw.get("start_time") or ""),
                 "startTs": raw.get("startTs") or raw.get("start_ts") or 0,
                 "durationMin": raw.get("durationMin") or raw.get("duration_min") or obj.duration_min or 30,
                 "teacher": raw.get("teacherName") or raw.get("teacher") or assigned_teacher_name,
             })
+        if lesson_status.lower() in ("cancelled", "canceled", "ended"):
+            # A cancelled class has no live timetable, even if a stale request
+            # row still carries its old status.
+            timetable = []
         locked = bool(obj.lock_until and obj.lock_until > timezone.now())
         terminated = getattr(obj.admission, "access_status", "active") == "terminated"
         out = {
@@ -591,6 +624,7 @@ class ClassRequestSerializer(serializers.ModelSerializer):
             "assignedTeacher": assigned_teacher_name,
             "assignedTeacherUid": uid_of_id(obj.assigned_teacher_id) if obj.assigned_teacher_id else "",
             "lessonId": ("L-%d" % obj.lesson_id) if obj.lesson_id else "",
+            "lessonStatus": lesson_status,
             "createdTs": ms(obj.created_at),
             "expiresTs": ms(obj.expires_at),
             "decidedTs": ms(obj.decided_at),
@@ -600,12 +634,17 @@ class ClassRequestSerializer(serializers.ModelSerializer):
             "locked": locked,
             "finalized": finalized,
             "terminated": terminated,
-            "canEditSchedule": bool(not locked and not terminated),
-            "canConfirm": bool(not locked and not terminated and not admin and obj.status == "open" and
+            # A lock restricts families/teachers only; staff can still assign
+            # or reschedule a class while the published timetable is locked.
+            "canEditSchedule": bool(not terminated and (admin or not locked)),
+            "canConfirm": bool(not terminated and obj.status == "open" and
+                               (admin or (not locked and not admin)) and
                                any(s["teacherAvailable"] for s in slots)),
-            "canAssign": bool(not locked and not terminated and admin and obj.status in ("open", "ready", "awaiting_student_slot", "awaiting_student_approval")),
-            "canConfirmTeacher": bool(not locked and not terminated and not admin and obj.status == "awaiting_student_approval"),
-            "canSelectTeacherSlot": bool(not locked and not terminated and not admin and obj.status == "awaiting_student_slot"),
+            "canAssign": bool(not terminated and admin and obj.status in ("open", "ready", "awaiting_student_slot", "awaiting_student_approval")),
+            "canConfirmTeacher": bool(not terminated and obj.status == "awaiting_student_approval" and
+                                      (admin or not locked)),
+            "canSelectTeacherSlot": bool(not terminated and obj.status == "awaiting_student_slot" and
+                                         (admin or not locked)),
         }
         if admin:
             from .models import TeacherProfile as TP

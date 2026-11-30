@@ -114,22 +114,32 @@ def release_lock(adm, cr=None):
     return changed
 
 
-def admission_blocked(adm):
+def _admin_override(actor):
+    """Admins may schedule around a timetable lock; termination still applies."""
+    return bool(actor and (getattr(actor, "role", "") == "admin" or
+                           getattr(actor, "is_staff", False)))
+
+
+def admission_blocked(adm, actor=None):
     if not adm:
         return ""
     if getattr(adm, "access_status", "active") == "terminated":
         return "account_terminated"
-    if is_locked(adm):
+    if not _admin_override(actor) and is_locked(adm):
         return "schedule_locked"
     return ""
 
 
-def guard_timetable_change(adm, cr=None):
-    """Return an error code if a timetable-changing action must be rejected."""
-    blocked = admission_blocked(adm)
+def guard_timetable_change(adm, cr=None, actor=None):
+    """Return an error code if a timetable-changing action must be rejected.
+
+    Staff can reschedule a locked class; families and teachers cannot. A
+    terminated account remains blocked for everyone.
+    """
+    blocked = admission_blocked(adm, actor)
     if blocked:
         return blocked
-    if cr and is_locked(cr):
+    if cr and not _admin_override(actor) and is_locked(cr):
         return "schedule_locked"
     return ""
 
@@ -185,14 +195,35 @@ def _parse_hhmm(value):
 
 
 def _slot_times(slots, horizon_days, now=None):
-    """Yield (slot, rank, timestamp_ms, day_offset) for recurring weekly slots."""
+    """Yield (slot, rank, timestamp_ms, day_offset) for recurring weekly slots.
+
+    A custom time applies to every selected weekday, so one slot can produce
+    lessons on several days. Legacy slots with a single ``weekday`` still work.
+    """
     now = now or timezone.now()
     for rank, slot in enumerate(slots or [], 1):
         if not isinstance(slot, dict):
             continue
-        weekday = slot.get("weekday")
+        weekdays = []
+        raw_weekdays = slot.get("weekdays")
+        if isinstance(raw_weekdays, (list, tuple)):
+            for value in raw_weekdays:
+                try:
+                    wd = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= wd <= 6 and wd not in weekdays:
+                    weekdays.append(wd)
+        if not weekdays:
+            try:
+                wd = slot.get("weekday")
+                wd = int(wd) if wd is not None else None
+            except (TypeError, ValueError):
+                wd = None
+            if wd is not None and 0 <= wd <= 6:
+                weekdays = [wd]
         hhmm = _parse_hhmm(slot.get("startTime") or slot.get("time"))
-        if weekday is None or hhmm is None:
+        if not weekdays or hhmm is None:
             try:
                 ts = int(slot.get("startTs") or 0)
             except (TypeError, ValueError):
@@ -200,24 +231,19 @@ def _slot_times(slots, horizon_days, now=None):
             if ts > _ms(now) + 5 * 60 * 1000:
                 yield slot, rank, ts, 0
             continue
-        try:
-            weekday = int(weekday)
-        except (TypeError, ValueError):
-            continue
-        if not 0 <= weekday <= 6:
-            continue
-        for offset in range(0, int(horizon_days) + 1):
-            day = (now + timedelta(days=offset)).date()
-            if day.weekday() != weekday:
-                continue
-            naive = datetime.combine(day, time(hhmm[0], hhmm[1]))
-            try:
-                aware = timezone.make_aware(naive, timezone.get_current_timezone())
-            except Exception:
-                aware = naive.replace(tzinfo=dt_timezone.utc)
-            if aware <= now + timedelta(minutes=5):
-                continue
-            yield slot, rank, int(aware.timestamp() * 1000), offset
+        for wd in weekdays:
+            for offset in range(0, int(horizon_days) + 1):
+                day = (now + timedelta(days=offset)).date()
+                if day.weekday() != wd:
+                    continue
+                naive = datetime.combine(day, time(hhmm[0], hhmm[1]))
+                try:
+                    aware = timezone.make_aware(naive, timezone.get_current_timezone())
+                except Exception:
+                    aware = naive.replace(tzinfo=dt_timezone.utc)
+                if aware <= now + timedelta(minutes=5):
+                    continue
+                yield slot, rank, int(aware.timestamp() * 1000), offset
 
 
 def ensure_invoice(adm, pkg=None, snapshot=None, marker="", amount=None,

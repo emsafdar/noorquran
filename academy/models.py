@@ -446,7 +446,8 @@ class ClassRequest(models.Model):
 class ClassSlot(models.Model):
     request = models.ForeignKey(ClassRequest, on_delete=models.CASCADE, related_name="slots")
     start_ts = models.BigIntegerField(default=0)
-    weekday = models.SmallIntegerField(null=True, blank=True)  # 0=Mon..6=Sun for recurring slots
+    weekday = models.SmallIntegerField(null=True, blank=True)  # first day; legacy single-day slots
+    weekdays = models.JSONField(default=list, blank=True)  # all selected weekdays for one recurring time
     start_time = models.CharField(max_length=16, blank=True, default="")  # HH:MM
     duration_min = models.PositiveIntegerField(default=30)
     rank = models.PositiveSmallIntegerField(default=1)

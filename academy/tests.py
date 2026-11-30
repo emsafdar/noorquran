@@ -461,6 +461,29 @@ class ClassRequestFlowTests(TestCase):
                       [x["id"].split("-")[1] for x in
                        teacher_view.get("/api/lessons/").json()["lessons"]])
 
+    def test_cancelled_lesson_is_not_reported_as_finalized_availability(self):
+        cr_id = self.make_request().json()["request"]["id"].split("-")[1]
+        slot_id = ClassSlot.objects.filter(request_id=cr_id).first().id
+        self.teacher_client.post(
+            "/api/class_requests/%s/interest/" % cr_id,
+            {"slotIds": [slot_id]}, format="json")
+        self.parent_client.post(
+            "/api/class_requests/%s/confirm_slot/" % cr_id,
+            {"slotId": "S-%d" % slot_id}, format="json")
+        assign = self.admin_client.post(
+            "/api/class_requests/%s/assign/" % cr_id,
+            {"teacher": self.teacher.name}, format="json")
+        lesson_id = assign.json()["lesson"]["id"].split("-")[1]
+        Lesson.objects.filter(pk=lesson_id).update(status="cancelled")
+
+        row = next((x for x in
+                    self.admin_client.get("/api/class_requests/").json()["requests"]
+                    if x["id"] == "CR-%s" % cr_id), None)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["lessonStatus"], "cancelled")
+        self.assertFalse(row["finalized"])
+        self.assertEqual(row["timetable"], [])
+
     def test_unpublished_teacher_cannot_show_interest(self):
         cr_id = self.make_request().json()["request"]["id"].split("-")[1]
         client = APIClient()
@@ -529,11 +552,11 @@ class ClassRequestFlowTests(TestCase):
         self.assertIsNotNone(inv)
         self.assertEqual(inv.amount, 80)
 
-    def test_custom_accepts_three_time_slots_across_selected_days(self):
+    def test_custom_days_and_times_make_three_recurring_options(self):
         client = APIClient()
         client.force_authenticate(self.parent)
-        slots = [{"weekday": wd, "startTime": t, "durationMin": 30}
-                 for wd in (0, 1)
+        # Two days and three times = three options, each repeating on both days.
+        slots = [{"weekdays": [0, 1], "startTime": t, "durationMin": 30}
                  for t in ("16:00", "17:00", "18:00")]
         res = client.post("/api/class_requests/", {
             "studentId": self.adm.code, "course": self.course.name,
@@ -541,9 +564,37 @@ class ClassRequestFlowTests(TestCase):
         }, format="json")
         self.assertEqual(res.status_code, 201)
         request = res.json()["request"]
-        self.assertEqual(len(request["timetable"]), 6)
+        self.assertEqual(len(request["timetable"]), 3)
+        self.assertEqual([s["weekdays"] for s in request["timetable"]],
+                         [[0, 1], [0, 1], [0, 1]])
         cr_id = request["id"].split("-")[1]
-        self.assertEqual(ClassSlot.objects.filter(request_id=cr_id).count(), 6)
+        slots = list(ClassSlot.objects.filter(request_id=cr_id).order_by("rank", "id"))
+        self.assertEqual(len(slots), 3)
+        self.assertTrue(all(list(s.weekdays) == [0, 1] for s in slots))
+
+    def test_custom_schedule_repeats_only_the_chosen_time(self):
+        client = APIClient()
+        client.force_authenticate(self.parent)
+        slots = [{"weekdays": [0, 1], "startTime": t, "durationMin": 30}
+                 for t in ("16:00", "17:00")]
+        res = client.post("/api/class_requests/", {
+            "studentId": self.adm.code, "course": self.course.name,
+            "package": "custom", "durationMin": 30, "slots": slots,
+        }, format="json")
+        self.assertEqual(res.status_code, 201)
+        cr_id = res.json()["request"]["id"].split("-")[1]
+        chosen = ClassSlot.objects.filter(request_id=cr_id).order_by("rank", "id")[1]
+        assigned = self.admin_client.post(
+            "/api/class_requests/%s/assign/" % cr_id,
+            {"teacher": self.teacher.name, "slotId": "S-%d" % chosen.pk}, format="json")
+        self.assertEqual(assigned.status_code, 201)
+
+        lessons = Lesson.objects.filter(series_key="CR-%s" % cr_id)
+        self.assertTrue(lessons.exists())
+        self.assertTrue(all(x.starts_at.hour == 17 for x in lessons))
+        cr = ClassRequest.objects.get(pk=int(cr_id))
+        self.assertEqual(len(cr.timetable), 1)
+        self.assertEqual(cr.timetable[0]["startTime"], "17:00")
 
     def test_custom_teacher_approval_locks_and_publishes_timetable(self):
         res = self.parent_client.post("/api/class_requests/", {
@@ -887,6 +938,15 @@ class PackageLockAndFeeTests(TestCase):
         }, format="json")
         self.assertEqual(res.status_code, 403)
         self.assertEqual(res.json()["error"], "schedule_locked")
+
+    def test_admin_can_schedule_while_timetable_is_locked(self):
+        self.assertEqual(self.select_package().status_code, 201)
+        start_ms = int((timezone.now() + timedelta(days=60)).timestamp() * 1000)
+        res = self.admin_client.post("/api/lessons/schedule/", {
+            "studentId": self.adm.code, "course": self.course.name,
+            "startTs": start_ms,
+        }, format="json")
+        self.assertEqual(res.status_code, 201)
 
     def test_unpaid_fee_terminates_classes_and_payment_resumes_teaching(self):
         self.assertEqual(self.select_package().status_code, 201)
