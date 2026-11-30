@@ -2592,7 +2592,7 @@ class QuizViewSet(viewsets.ModelViewSet):
         if student_code:
             if not owns_reg(me, student_code) and me.role != "admin":
                 return Response({"error": "forbidden"}, status=403)
-        elif me.role != "admin":
+        elif me.role not in ("admin", "student"):
             return Response({"error": "forbidden"}, status=403)
         target = me
         if student_code:

@@ -740,6 +740,7 @@ class QuizSerializer(serializers.ModelSerializer):
     def to_representation(self, obj):
         data = super().to_representation(obj)
         data["id"] = "Q-%d" % obj.id
+        data["createdTs"] = ms(obj.created_at)
         return data
 
 
@@ -753,6 +754,7 @@ class QuizPublicSerializer(serializers.ModelSerializer):
     def to_representation(self, obj):
         data = super().to_representation(obj)
         data["id"] = "Q-%d" % obj.id
+        data["createdTs"] = ms(obj.created_at)
         data["questions"] = [
             {k: v for k, v in q.items() if k != "answer"}
             for q in (data.get("questions") or [])

@@ -14,8 +14,9 @@ from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
 from .models import (
-    AccountRequest, Admission, Cert, ClassRequest, ClassSlot, Course, Invoice, Lesson,
-    Notification, Package, PackageSlot, TeacherInterest, TeacherProfile, User,
+    AccountRequest, Admission, Attempt, Cert, ClassRequest, ClassSlot, Course, Invoice,
+    Lesson, Notification, Package, PackageSlot, Quiz, TeacherInterest, TeacherProfile,
+    User,
 )
 from .access import user_can_join_lesson
 from .routing import websocket_urlpatterns
@@ -996,3 +997,42 @@ class PackageLockAndFeeTests(TestCase):
         }, format="json")
         self.assertEqual(blocked.status_code, 403)
         self.assertEqual(blocked.json()["error"], "schedule_locked")
+
+
+class QuizPortalTests(TestCase):
+    def setUp(self):
+        self.student = make_user("quiz-student@example.com", "student", "Quiz Student")
+        self.client = APIClient()
+        self.client.force_authenticate(self.student)
+        self.quiz = Quiz.objects.create(
+            title="Tajweed Basics", course="Tajweed", by="Teacher",
+            questions=[
+                {"q": "One?", "choices": ["A", "B"], "answer": 1},
+                {"q": "Two?", "choices": ["A", "B"], "answer": 0},
+            ],
+        )
+
+    def test_student_quiz_list_hides_answers_and_includes_created_ts(self):
+        res = self.client.get("/api/quizzes/")
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        quizzes = data["quizzes"] if isinstance(data, dict) else data
+        quiz = quizzes[0]
+        self.assertEqual(quiz["id"], "Q-%d" % self.quiz.id)
+        self.assertTrue(quiz["createdTs"])
+        self.assertTrue(all("answer" not in q for q in quiz["questions"]))
+
+    def test_student_can_submit_own_quiz_without_student_id(self):
+        res = self.client.post("/api/quizzes/%d/submit/" % self.quiz.id,
+                               {"answers": [1, 1]}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["score"], 1)
+        self.assertEqual(res.json()["total"], 2)
+        attempt = Attempt.objects.get()
+        self.assertEqual(attempt.user_id, self.student.id)
+        self.assertEqual(attempt.student_code, "")
+
+        mine = self.client.get("/api/attempts/").json()
+        self.assertEqual(len(mine["attempts"]), 1)
+        self.assertEqual(mine["attempts"][0]["quizId"], "Q-%d" % self.quiz.id)
+        self.assertTrue(mine["attempts"][0]["ts"])
