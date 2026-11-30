@@ -58,6 +58,62 @@ def is_locked(obj):
     return bool(until and until > timezone.now())
 
 
+def purge_scheduling_slots(cr):
+    """Delete one-off availability slots once a real class has been assigned.
+
+    ClassSlot rows only exist while teachers/admin choose a concrete slot. The
+    published weekly timetable lives in ``ClassRequest.timetable`` and the
+    scheduled lessons, so keeping the temporary rows only produces stale
+    "timeslot1 — waiting for teacher interest" lines in every portal.
+    """
+    if not cr or not getattr(cr, "assigned_teacher_id", None) or not getattr(cr, "lesson_id", None):
+        return False
+    if getattr(cr, "status", "") not in ("scheduled", "ready", "cancelled"):
+        return False
+    slots = list(cr.slots.all().order_by("rank", "id"))
+    if not slots:
+        return False
+    if not cr.timetable:
+        cr.timetable = [{
+            "id": "TS-%d" % (s.rank or i + 1),
+            "label": s.start_time or ("timeslot%d" % (s.rank or i + 1)),
+            "weekday": s.weekday,
+            "startTime": s.start_time or "",
+            "startTs": s.start_ts or 0,
+            "durationMin": s.duration_min or cr.duration_min or 30,
+            "teacherName": cr.assigned_teacher.name,
+        } for i, s in enumerate(slots)]
+    cr.selected_slot = None
+    cr.save(update_fields=["timetable", "selected_slot"])
+    cr.slots.all().delete()
+    return True
+
+
+def release_lock(adm, cr=None):
+    """Clear a timetable lock when its last active request is cancelled."""
+    if not adm:
+        return False
+    remaining = ClassRequest.objects.filter(admission=adm).exclude(
+        status__in=("cancelled", "expired"))
+    if cr:
+        remaining = remaining.exclude(pk=cr.pk)
+    if remaining.filter(lock_until__gt=timezone.now()).exists():
+        return False
+    changed = False
+    if getattr(adm, "lock_until", None):
+        adm.lock_started_at = None
+        adm.lock_until = None
+        adm.save(update_fields=["lock_started_at", "lock_until"])
+        changed = True
+    if cr and (cr.lock_until or cr.schedule_generated_until or cr.lock_notified):
+        cr.lock_until = None
+        cr.schedule_generated_until = None
+        cr.lock_notified = False
+        cr.save(update_fields=["lock_until", "schedule_generated_until", "lock_notified"])
+        changed = True
+    return changed
+
+
 def admission_blocked(adm):
     if not adm:
         return ""

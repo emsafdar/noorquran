@@ -367,6 +367,7 @@ def setup_admission_package(adm, course_name, package_id=None, custom=False, cus
         req.assigned_teacher = first_lesson.teacher
         req.decided_at = timezone.now()
         req.save(update_fields=["status", "assigned_teacher", "lesson", "decided_at"])
+        policy.purge_scheduling_slots(req)
     notify_package_selection(adm, pkg, "fixed", inv=inv, teachers=teachers)
     return {"admission": adm, "request": req, "invoice": inv, "teachers": teachers, "lesson": first_lesson}, None
 

@@ -264,6 +264,14 @@ def clamp_minutes(value, default=30):
         return default
 
 
+def custom_package_price(duration_min):
+    """Custom availability pricing: 30 min = $50, 60 min = $80."""
+    try:
+        return 80 if int(duration_min or 30) >= 60 else 50
+    except (TypeError, ValueError):
+        return 50
+
+
 def package_snapshot(pkg):
     if not pkg:
         return {}
@@ -296,7 +304,8 @@ def normalize_custom_slots(raw, default_duration=30):
         return []
     out = []
     seen = set()
-    for item in raw[:7]:
+    # Up to 3 preferred times across 7 weekdays = 21 day/time combinations.
+    for item in raw[:21]:
         if not isinstance(item, dict):
             continue
         start_time = str(item.get("startTime") or item.get("time") or "").strip()[:16]
@@ -1432,10 +1441,11 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             custom_slots = normalize_custom_slots(raw_slots, dur)
             if len(custom_slots) < 1:
                 return Response({"error": "custom_slots_required"}, status=400)
+            custom_price = custom_package_price(dur)
             snap = {
                 "id": "custom",
                 "name": "Custom package",
-                "price": 50,
+                "price": custom_price,
                 "currency": "USD",
                 "courseId": "",
                 "courseName": course,
@@ -1462,14 +1472,14 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                                          duration_min=s.get("durationMin") or dur, rank=rank)
             cr.schedule_horizon_days = policy.DEFAULT_LOCK_DAYS
             cr.save(update_fields=["schedule_horizon_days"])
-            notify_admins("availability", "New custom availability request: %s (%s) • %s • %d min • %d day/time slot(s). $50 custom package. Voucher after assignment." % (adm.user.name, adm.code, course, dur, len(custom_slots)))
+            notify_admins("availability", "New custom availability request: %s (%s) • %s • %d min • %d day/time slot(s). $%d custom package. Voucher after assignment." % (adm.user.name, adm.code, course, dur, len(custom_slots), custom_price))
             reached = 0
             for teacher in active_teachers_for_course(course):
                 notify(teacher, "availability", "Student availability request: %s (%s) • %s • %d min • %d day/time slot(s). Open Availability and select slots you can teach." % (adm.user.name, adm.code, course, dur, len(custom_slots)))
                 reached += 1
             if not reached:
                 notify_admins("availability", "No published teacher for %s — assign one before confirming." % course)
-            notify_family(cr, "package_request", "Custom schedule submitted ($50). Teachers will mark availability; admin will assign and fee voucher will be generated.")
+            notify_family(cr, "package_request", "Custom schedule submitted ($%d). Teachers will mark availability; admin will assign and fee voucher will be generated." % custom_price)
             return Response({"ok": True, "request": ClassRequestSerializer(cr, context={"request": request}).data}, status=201)
 
         # Fixed package: use configured timetable slots when present.
@@ -1520,6 +1530,7 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             if first_lesson and first_lesson.teacher_id:
                 cr.status="scheduled"; cr.assigned_teacher=first_lesson.teacher; cr.lesson=first_lesson; cr.decided_at=timezone.now()
                 cr.save(update_fields=["status","assigned_teacher","lesson","decided_at"])
+                policy.purge_scheduling_slots(cr)
             slot_teachers = {s.teacher for s in slots_src if s.teacher_id}
             for t in slot_teachers:
                 notify(t, "fee_wait", "Student %s selected fixed package %s. Fee voucher %s ($%s) waiting for payment." % (adm.user.name, pkg.name, inv.ref, inv.amount))
@@ -1721,12 +1732,13 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             inv = None
             if cr.package_mode == "custom":
                 snap = cr.package_snapshot if isinstance(cr.package_snapshot, dict) else {}
-                if int(snap.get("price") or 0) != 50:
-                    snap = dict(snap); snap["price"] = 50
+                custom_price = custom_package_price(snap.get("durationMin") or cr.duration_min)
+                if int(snap.get("price") or 0) != custom_price:
+                    snap = dict(snap); snap["price"] = custom_price
                     cr.package_snapshot = snap
                     cr.save(update_fields=["package_snapshot"])
                 inv, _ = policy.ensure_invoice(
-                    adm, snapshot=snap, marker=("nq-custom:CR-%d" % cr.id), amount=50,
+                    adm, snapshot=snap, marker=("nq-custom:CR-%d" % cr.id), amount=custom_price,
                     title=("Custom availability - %s" % (adm.course or "Course"))[:120],
                     by_name=request.user.name,
                     teachers=([cr.assigned_teacher] if cr.assigned_teacher_id else []),
@@ -1749,9 +1761,13 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 policy.generate_schedule(
                     adm, cr, approved_slots, teacher=cr.assigned_teacher,
                     by_name=request.user.name, notify_users=True)
+                cr.status = "scheduled"
+                cr.decided_at = timezone.now()
+                cr.save(update_fields=["status", "lesson", "decided_at"])
+                policy.purge_scheduling_slots(cr)
             if inv and cr.assigned_teacher_id:
                 notify(cr.assigned_teacher, "fee_wait", "Student %s (%s) approved you. Fee voucher %s ($%s) is waiting for payment." % (adm.user.name, adm.code, inv.ref, inv.amount))
-            notify_admins("availability", "%s approved proposed teacher for %s (%s). Voucher generated/pending; schedule a concrete slot if needed." % (cr.admission.user.name, cr.course, cr.admission.code))
+            notify_admins("availability", "%s approved proposed teacher for %s (%s). Timetable published; voucher generated/pending." % (cr.admission.user.name, cr.course, cr.admission.code))
             return Response({"ok": True, "request": ClassRequestSerializer(cr, context={"request": request}).data})
         return self.assign(request, pk=pk)
 
@@ -1914,16 +1930,18 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         cr.lesson = lesson
         cr.decided_at = timezone.now()
         cr.save(update_fields=["status", "assigned_teacher", "lesson", "decided_at"])
+        policy.purge_scheduling_slots(cr)
         inv = None
         if adm:
             if cr.package_mode == "custom":
                 snap = cr.package_snapshot if isinstance(cr.package_snapshot, dict) else {}
-                if int(snap.get("price") or 0) != 50:
-                    snap = dict(snap); snap["price"] = 50
+                custom_price = custom_package_price(snap.get("durationMin") or cr.duration_min)
+                if int(snap.get("price") or 0) != custom_price:
+                    snap = dict(snap); snap["price"] = custom_price
                     cr.package_snapshot = snap
                     cr.save(update_fields=["package_snapshot"])
                 inv, _ = policy.ensure_invoice(
-                    adm, snapshot=snap, marker=("nq-custom:CR-%d" % cr.id), amount=50,
+                    adm, snapshot=snap, marker=("nq-custom:CR-%d" % cr.id), amount=custom_price,
                     title=("Custom availability - %s" % (adm.course or "Course"))[:120],
                     by_name=request.user.name, teachers=[teacher], notify_users=True)
             elif cr.package_mode == "fixed" and cr.package_id:
@@ -1948,19 +1966,31 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
         cr = self.get_object()
-        blocked = policy.guard_timetable_change(cr.admission, cr)
-        if blocked:
-            return Response({"error": blocked}, status=403)
         me = request.user
         admin = me.role == "admin" or me.is_staff
+        # Staff can cancel a locked request; families cannot use cancel to edit
+        # around the timetable lock.
+        if not admin:
+            blocked = policy.guard_timetable_change(cr.admission, cr)
+            if blocked:
+                return Response({"error": blocked}, status=403)
         if not (admin or cr.student_id == me.id or owns_reg(me, cr.admission.code)):
             return Response({"error": "forbidden"}, status=403)
         if cr.status in ("scheduled", "cancelled", "expired"):
             return Response({"error": "bad_status"}, status=400)
+        teacher = cr.assigned_teacher
         cr.status = "cancelled"
-        cr.save(update_fields=["status"])
-        notify_admins("availability", "%s cancelled an availability request (%s)."
-                      % (cr.admission.user.name, cr.admission.code))
+        cr.selected_slot = None
+        cr.save(update_fields=["status", "selected_slot"])
+        cr.slots.all().delete()
+        policy.release_lock(cr.admission, cr)
+        label = "%s (%s, %s)" % (cr.admission.user.name, cr.admission.code, cr.course)
+        notify_family(cr, "availability",
+                      "Availability request for %s was cancelled. Your previous times are no longer active." % label)
+        if teacher:
+            notify(teacher, "availability", "Availability request for %s was cancelled." % label)
+        notify_admins("availability", "%s cancelled an availability request for %s."
+                      % (me.name, label))
         return Response({"ok": True})
 
 
@@ -1970,9 +2000,7 @@ def lesson_editable(lesson):
         return False
     if not lesson.starts_at:
         return True
-    now = timezone.now()
-    return not (now >= lesson.starts_at - timedelta(minutes=10) and
-                now <= lesson.starts_at + timedelta(minutes=lesson.duration_min + 30))
+    return timezone.now() < lesson.starts_at - timedelta(minutes=10)
 
 
 class LessonViewSet(viewsets.ModelViewSet):
@@ -2243,9 +2271,54 @@ class LessonViewSet(viewsets.ModelViewSet):
         # Students/parents cancel via availability requests; lesson cancel is staff/teacher only.
         if not (staff or is_own_teacher):
             return Response({"error": "forbidden"}, status=403)
-        lesson.status = "cancelled"
-        lesson.save()
-        return Response({"ok": True})
+        if not lesson_editable(lesson):
+            return Response({"error": "lesson_not_editable"}, status=400)
+
+        adm = lesson.admission or reg_owner(lesson.student_code)
+        cr = None
+        parts = str(lesson.series_key or "").split("-")
+        if len(parts) == 2 and parts[0] == "CR" and parts[1].isdigit():
+            cr = ClassRequest.objects.filter(pk=int(parts[1])).first()
+        if cr:
+            adm = cr.admission or adm
+
+        cancelled_ids = [lesson.id]
+        if staff and cr:
+            # An admin cancelling a class cancels the generated timetable, not
+            # just one instance. Past lessons stay for attendance history.
+            future = Lesson.objects.filter(
+                series_key=lesson.series_key, status__in=("scheduled", "requested")
+            ).filter(Q(starts_at__isnull=True) | Q(starts_at__gte=timezone.now()))
+            cancelled_ids = list(future.values_list("id", flat=True))
+            future.update(status="cancelled")
+            cr.status = "cancelled"
+            cr.lesson = None
+            cr.save(update_fields=["status", "lesson"])
+            cr.selected_slot = None
+            cr.save(update_fields=["selected_slot"])
+            cr.slots.all().delete()
+            policy.release_lock(adm, cr)
+            what = "class timetable"
+        else:
+            lesson.status = "cancelled"
+            lesson.save(update_fields=["status"])
+            what = "class"
+
+        label = "%s (%s)" % (lesson.course or "Class",
+                             (adm.code if adm else lesson.student_code))
+        if adm:
+            text = "%s cancelled your %s: %s. Ask admin to arrange a new class." % (
+                me.name, what, label)
+            notify(adm.user, "lesson", text)
+            if adm.parent_id and adm.parent_id != adm.user_id:
+                notify(adm.parent, "lesson", text)
+        if lesson.teacher:
+            notify(lesson.teacher, "lesson",
+                   "%s cancelled the %s you teach: %s." % (me.name, what, label))
+        notify_admins("lesson", "%s cancelled the %s for %s."
+                      % (me.name, what, label))
+        return Response({"ok": True, "cancelled": cancelled_ids,
+                         "series": bool(staff and cr)})
 
     @action(detail=True, methods=["post"])
     def join_group(self, request, pk=None):

@@ -537,9 +537,36 @@ class ClassRequestSerializer(serializers.ModelSerializer):
                     tm["slotIds"].append(sid)
                     tm["slotLabels"].append(label)
             slots.append(row)
+        assigned_teacher_name = obj.assigned_teacher.name if obj.assigned_teacher_id else ""
+        finalized = bool(obj.assigned_teacher_id and obj.lesson_id and
+                         obj.status in ("scheduled", "ready"))
+        if finalized:
+            # Availability slots are scheduling-only. Once a real teacher and
+            # lesson exist, only the published timetable should be exposed.
+            slots = []
         selected = "S-%d" % obj.selected_slot_id if obj.selected_slot_id else ""
         snap = obj.package_snapshot if isinstance(obj.package_snapshot, dict) else {}
-        assigned_teacher_name = obj.assigned_teacher.name if obj.assigned_teacher_id else ""
+        timetable = []
+        for i, raw in enumerate(obj.timetable if isinstance(obj.timetable, list) else []):
+            if not isinstance(raw, dict):
+                continue
+            wd = raw.get("weekday")
+            try:
+                wd = int(wd) if wd is not None and str(wd) != "" else None
+            except (TypeError, ValueError):
+                wd = None
+            if wd is not None and not 0 <= wd <= 6:
+                wd = None
+            timetable.append({
+                "id": raw.get("id") or ("T-%d" % (i + 1)),
+                "label": raw.get("label") or "",
+                "weekday": wd,
+                "weekdayLabel": weekday_names[wd] if wd is not None else "",
+                "startTime": str(raw.get("startTime") or raw.get("start_time") or ""),
+                "startTs": raw.get("startTs") or raw.get("start_ts") or 0,
+                "durationMin": raw.get("durationMin") or raw.get("duration_min") or obj.duration_min or 30,
+                "teacher": raw.get("teacherName") or raw.get("teacher") or assigned_teacher_name,
+            })
         locked = bool(obj.lock_until and obj.lock_until > timezone.now())
         terminated = getattr(obj.admission, "access_status", "active") == "terminated"
         out = {
@@ -551,7 +578,7 @@ class ClassRequestSerializer(serializers.ModelSerializer):
             "packageName": obj.package.name if obj.package_id else (snap.get("name") or ""),
             "packageMode": obj.package_mode or "",
             "packageSnapshot": snap,
-            "timetable": obj.timetable if isinstance(obj.timetable, list) else [],
+            "timetable": timetable,
             "durationMin": obj.duration_min,
             "preference": obj.preference,
             "preferredTeacher": obj.preferred_teacher,
@@ -571,6 +598,7 @@ class ClassRequestSerializer(serializers.ModelSerializer):
             "scheduleHorizonDays": int(obj.schedule_horizon_days or 30),
             "scheduleGeneratedUntilTs": ms(obj.schedule_generated_until),
             "locked": locked,
+            "finalized": finalized,
             "terminated": terminated,
             "canEditSchedule": bool(not locked and not terminated),
             "canConfirm": bool(not locked and not terminated and not admin and obj.status == "open" and
