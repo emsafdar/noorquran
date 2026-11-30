@@ -335,14 +335,20 @@ def generate_schedule(adm, cr, slots, horizon_days=None, teacher=None,
 def _admissions_for_invoice(inv):
     if not inv:
         return []
-    q = Q(code=inv.student_code) if inv.student_code else Q()
-    if inv.student_id:
-        q = q | Q(user_id=inv.student_id) | Q(parent_id=inv.student_id)
-    if inv.student and inv.student.email:
-        q = q | Q(email=inv.student.email)
-    if not q:
-        return []
-    return list(Admission.objects.filter(q).distinct().select_related("user", "parent"))
+    # A student can have several course admissions. An invoice belongs to one
+    # course, so scope it by student code before falling back to older invoices.
+    if inv.student_code:
+        qs = Admission.objects.filter(code=inv.student_code)
+    else:
+        q = Q()
+        if inv.student_id:
+            q = q | Q(user_id=inv.student_id) | Q(parent_id=inv.student_id)
+        if inv.student and inv.student.email:
+            q = q | Q(email=inv.student.email)
+        if not q:
+            return []
+        qs = Admission.objects.filter(q)
+    return list(qs.distinct().select_related("user", "parent"))
 
 
 def apply_unpaid_enforcement(now=None):

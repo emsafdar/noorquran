@@ -160,9 +160,23 @@ def owns_reg(user, code):
     return False
 
 
-def my_admission(user):
-    return (Admission.objects.filter(Q(user=user) | Q(parent=user))
-            .order_by("-created_at").first())
+def my_admission(user, course=None):
+    qs = Admission.objects.filter(Q(user=user) | Q(parent=user)).order_by("-created_at")
+    wanted = str(course or "").strip().casefold()
+    if wanted:
+        # A student may have one admission per course. Pick the course the
+        # caller is actually changing instead of blindly taking the newest.
+        for adm in qs:
+            snap = adm.package_snapshot if isinstance(adm.package_snapshot, dict) else {}
+            names = [
+                adm.course,
+                adm.package.course.name if adm.package_id and adm.package.course_id else "",
+                snap.get("courseName") or "",
+            ]
+            if any(str(n or "").strip().casefold() == wanted for n in names):
+                return adm
+        return None
+    return qs.first()
 
 
 def norm_text(value):
@@ -1361,33 +1375,45 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         me = request.user
         if me.role not in ("parent", "student", "admin"):
             return Response({"error": "forbidden"}, status=403)
-        code = str(d.get("studentId") or "")[:40]
-        if code:
-            adm = reg_owner(code)
-            if not adm:
-                return Response({"error": "bad_student"}, status=400)
-            if me.role != "admin" and not owns_reg(me, code):
-                return Response({"error": "forbidden"}, status=403)
-        else:
-            adm = my_admission(me)
+        requested_course = str(d.get("course") or "")[:60]
+        if me.role == "student":
+            # A student only ever schedules their own course. Ignore any
+            # client-supplied student id and select the enrolled admission by
+            # the course shown in the availability form.
+            adm = my_admission(me, requested_course)
             if not adm:
                 return Response({"error": "no_student"}, status=400)
             code = adm.code
+        else:
+            code = str(d.get("studentId") or "")[:40]
+            if code:
+                adm = reg_owner(code)
+                if not adm:
+                    return Response({"error": "bad_student"}, status=400)
+                if me.role != "admin" and not owns_reg(me, code):
+                    return Response({"error": "forbidden"}, status=403)
+            else:
+                adm = my_admission(me, requested_course)
+                if not adm:
+                    return Response({"error": "no_student"}, status=400)
+                code = adm.code
         blocked = policy.guard_timetable_change(adm)
         if blocked:
             return Response({"error": blocked,
-                             "message": "Timetable is locked. You may continue with the same slots or choose new ones after the lock ends."}, status=403)
-        existing_open = ClassRequest.objects.filter(
-                admission=adm, status__in=("open", "ready")).order_by("-created_at").first()
-        if existing_open:
-            return Response({"ok": True, "request": ClassRequestSerializer(existing_open, context={"request": request}).data, "existing": True})
+                             "message": "Timetable is locked for this course. You may continue with the same slots or choose new ones after the lock ends."}, status=403)
 
         wanted_pkg = d.get("packageId") or d.get("package")
-        custom = bool(d.get("customPackage")) or str(d.get("packageMode") or "").lower() == "custom"
-        pkg = None if custom else (resolve_package(wanted_pkg, adm.course) or adm.package)
+        custom = (bool(d.get("customPackage")) or
+                  str(d.get("packageMode") or "").lower() == "custom" or
+                  str(wanted_pkg or "").strip().lower() == "custom")
+        pkg = None if custom else (resolve_package(wanted_pkg, requested_course or adm.course) or adm.package)
         if wanted_pkg and not custom and not pkg:
             return Response({"error": "bad_package"}, status=400)
-        course = str(d.get("course") or adm.course or (pkg.course.name if pkg and pkg.course_id else "") or "")[:60] or "Quran Class"
+        course = requested_course or adm.course or (pkg.course.name if pkg and pkg.course_id else "") or "Quran Class"
+        existing_open = ClassRequest.objects.filter(
+                admission=adm, course=course, status__in=("open", "ready")).order_by("-created_at").first()
+        if existing_open:
+            return Response({"ok": True, "request": ClassRequestSerializer(existing_open, context={"request": request}).data, "existing": True})
         dur = clamp_minutes((pkg.duration_min if pkg else None) or d.get("durMin") or d.get("durationMin"), 30)
         pref = str(d.get("preference") or "any").lower()[:10]
         if pref not in ("any", "male", "female", "named"):
@@ -1690,7 +1716,7 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         # approved - move to ready and finalize assignment with selected teacher/slot
         cr.status = "ready"
         cr.save(update_fields=["status"])
-        if not cr.selected_slot_id and not cr.slots.exists():
+        if not cr.selected_slot_id:
             adm = cr.admission
             inv = None
             if cr.package_mode == "custom":
@@ -1711,9 +1737,21 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                     by_name=request.user.name,
                     teachers=([cr.assigned_teacher] if cr.assigned_teacher_id else []),
                     notify_users=True)
+            if cr.assigned_teacher_id:
+                policy.apply_lock(adm, cr, cr.package, [cr.assigned_teacher], notify_users=True)
+                # Keep the approved recurring days visible as upcoming classes;
+                # the selected-slot list itself is no longer shown to family.
+                approved_slots = [{
+                    "weekday": s.weekday, "startTime": s.start_time,
+                    "durationMin": s.duration_min, "startTs": s.start_ts,
+                    "teacherUid": ("u-%d" % cr.assigned_teacher_id),
+                } for s in cr.slots.all()]
+                policy.generate_schedule(
+                    adm, cr, approved_slots, teacher=cr.assigned_teacher,
+                    by_name=request.user.name, notify_users=True)
             if inv and cr.assigned_teacher_id:
                 notify(cr.assigned_teacher, "fee_wait", "Student %s (%s) approved you. Fee voucher %s ($%s) is waiting for payment." % (adm.user.name, adm.code, inv.ref, inv.amount))
-            notify_admins("availability", "%s approved proposed teacher for %s (%s). Voucher generated/pending; schedule a slot." % (cr.admission.user.name, cr.course, cr.admission.code))
+            notify_admins("availability", "%s approved proposed teacher for %s (%s). Voucher generated/pending; schedule a concrete slot if needed." % (cr.admission.user.name, cr.course, cr.admission.code))
             return Response({"ok": True, "request": ClassRequestSerializer(cr, context={"request": request}).data})
         return self.assign(request, pk=pk)
 

@@ -506,6 +506,31 @@ class ClassRequestFlowTests(TestCase):
         lesson = Lesson.objects.get(pk=res.json()["lesson"]["id"].split("-")[1])
         self.assertEqual(lesson.duration_min, 45)
 
+    def test_custom_teacher_approval_locks_and_publishes_timetable(self):
+        res = self.parent_client.post("/api/class_requests/", {
+            "studentId": self.adm.code, "course": self.course.name,
+            "package": "custom",
+            "slots": [{"weekday": 0, "startTime": "17:00", "durationMin": 30}],
+        }, format="json")
+        self.assertEqual(res.status_code, 201)
+        cr_id = res.json()["request"]["id"].split("-")[1]
+        proposed = self.admin_client.post(
+            "/api/class_requests/%s/assign/" % cr_id,
+            {"teacher": self.teacher.name}, format="json")
+        self.assertEqual(proposed.status_code, 200)
+        self.assertEqual(proposed.json()["request"]["status"], "awaiting_student_approval")
+        approved = self.student_client.post(
+            "/api/class_requests/%s/confirm_teacher/" % cr_id,
+            {"approve": True}, format="json")
+        self.assertEqual(approved.status_code, 200)
+        self.assertFalse(approved.json()["request"]["canEditSchedule"])
+        cr = ClassRequest.objects.get(pk=cr_id)
+        self.assertIsNotNone(cr.lock_until)
+        self.assertGreater(cr.lock_until, timezone.now())
+        self.assertTrue(Lesson.objects.filter(series_key="CR-%s" % cr_id).exists())
+        self.assertTrue(Invoice.objects.filter(
+            student_code=self.adm.code, note__contains="nq-custom:CR-%s" % cr_id).exists())
+
 
 class CertMineTests(TestCase):
     def setUp(self):
@@ -803,3 +828,25 @@ class PackageLockAndFeeTests(TestCase):
         self.assertTrue(user_can_join_lesson(self.teacher, lesson))
         self.assertTrue(Notification.objects.filter(
             user=self.teacher, kind="access_restored").exists())
+
+    def test_lock_is_course_specific_and_student_uses_own_admission(self):
+        self.assertEqual(self.select_package().status_code, 201)
+        other = Admission.objects.create(
+            user=self.student, parent=self.parent, course="Second Course")
+        student_client = APIClient()
+        student_client.force_authenticate(self.student)
+        res = student_client.post("/api/class_requests/", {
+            "course": "Second Course", "package": self.pkg.slug,
+        }, format="json")
+        self.assertEqual(res.status_code, 201)
+        cr = ClassRequest.objects.get(pk=res.json()["request"]["id"].split("-")[1])
+        self.assertEqual(cr.admission_id, other.id)
+        other.refresh_from_db()
+        self.assertGreater(other.lock_until, timezone.now())
+        self.adm.refresh_from_db()
+        self.assertGreater(self.adm.lock_until, timezone.now())
+        blocked = student_client.post("/api/class_requests/", {
+            "course": "Second Course", "package": self.pkg.slug,
+        }, format="json")
+        self.assertEqual(blocked.status_code, 403)
+        self.assertEqual(blocked.json()["error"], "schedule_locked")
