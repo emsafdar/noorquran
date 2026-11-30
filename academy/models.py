@@ -300,6 +300,10 @@ class Admission(models.Model):
     manzil = models.CharField(max_length=200, blank=True, default="")
     attendance = models.PositiveIntegerField(default=0)
     notes = models.TextField(blank=True, default="")
+    quiz_title = models.CharField(max_length=200, blank=True, default="")
+    quiz_score = models.PositiveIntegerField(default=0)
+    quiz_total = models.PositiveIntegerField(default=0)
+    quiz_at = models.BigIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -483,7 +487,8 @@ class Quiz(models.Model):
     title = models.CharField(max_length=200)
     course = models.CharField(max_length=60, blank=True, default="")
     questions = models.JSONField(default=list)  # [{q, choices[], answer}]
-    active = models.BooleanField(default=True)
+    active = models.BooleanField(default=False)  # True once sent to the course
+    sent_at = models.BigIntegerField(default=0)
     by = models.CharField(max_length=80, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
 

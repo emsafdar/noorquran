@@ -1004,8 +1004,11 @@ class QuizPortalTests(TestCase):
         self.student = make_user("quiz-student@example.com", "student", "Quiz Student")
         self.client = APIClient()
         self.client.force_authenticate(self.student)
+        self.admission = Admission.objects.create(
+            user=self.student, code="NQ-QZ0", course="Tajweed")
         self.quiz = Quiz.objects.create(
             title="Tajweed Basics", course="Tajweed", by="Teacher",
+            active=True, sent_at=1,
             questions=[
                 {"q": "One?", "choices": ["A", "B"], "answer": 1},
                 {"q": "Two?", "choices": ["A", "B"], "answer": 0},
@@ -1030,9 +1033,187 @@ class QuizPortalTests(TestCase):
         self.assertEqual(res.json()["total"], 2)
         attempt = Attempt.objects.get()
         self.assertEqual(attempt.user_id, self.student.id)
-        self.assertEqual(attempt.student_code, "")
+        self.assertEqual(attempt.student_code, "NQ-QZ0")
 
         mine = self.client.get("/api/attempts/").json()
         self.assertEqual(len(mine["attempts"]), 1)
         self.assertEqual(mine["attempts"][0]["quizId"], "Q-%d" % self.quiz.id)
         self.assertTrue(mine["attempts"][0]["ts"])
+
+    def test_submit_updates_student_quiz_progress(self):
+        adm = Admission.objects.create(
+            user=self.student, code="NQ-QZ1", course="Tajweed", teacher="Quiz Teacher")
+        other = Admission.objects.create(
+            user=self.student, code="NQ-QZQ", course="Qaida", teacher="Quiz Teacher")
+        res = self.client.post("/api/quizzes/%d/submit/" % self.quiz.id,
+                               {"answers": [1, 0]}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.json()["progressUpdated"])
+        adm.refresh_from_db()
+        self.assertEqual(adm.quiz_title, "Tajweed Basics")
+        self.assertEqual(adm.quiz_score, 2)
+        self.assertEqual(adm.quiz_total, 2)
+        self.assertGreater(adm.quiz_at, 0)
+        other.refresh_from_db()
+        self.assertEqual(other.quiz_title, "")
+        progress = self.client.get("/api/admissions/progress_value/?code=NQ-QZ1").json()
+        self.assertEqual(progress["progress"]["quizScore"], 2)
+
+    def test_teacher_must_choose_course_when_creating_a_quiz(self):
+        teacher = make_user("quiz-create@example.com", "teacher", "Quiz Creator")
+        client = APIClient()
+        client.force_authenticate(teacher)
+        payload = {
+            "title": "New Quiz", "course": "",
+            "questions": [{"q": "One?", "choices": ["A", "B"], "answer": 0}],
+        }
+        self.assertEqual(client.post("/api/quizzes/", payload, format="json").status_code, 400)
+        payload["course"] = "Tajweed"
+        self.assertEqual(client.post("/api/quizzes/", payload, format="json").status_code, 201)
+        created = Quiz.objects.get(title="New Quiz")
+        self.assertFalse(created.active)
+        self.assertEqual(created.sent_at, 0)
+
+    def test_teacher_send_releases_draft_quiz_and_notifies_course_students(self):
+        teacher = make_user("quiz-sender@example.com", "teacher", "Quiz Sender")
+        teacher_client = APIClient()
+        teacher_client.force_authenticate(teacher)
+        draft = Quiz.objects.create(
+            title="Draft Quiz", course="Tajweed", by="Quiz Sender",
+            questions=[{"q": "One?", "choices": ["A", "B"], "answer": 0}],
+        )
+        self.assertFalse(draft.active)
+
+        # Students cannot see or submit a draft.
+        self.assertEqual(len(self.client.get("/api/quizzes/").json()), 1)
+        self.assertEqual(self.client.post("/api/quizzes/%d/submit/" % draft.id,
+                                          {"answers": [0]}, format="json").status_code, 404)
+        # Teachers see their own draft.
+        teacher_quizzes = teacher_client.get("/api/quizzes/").json()
+        teacher_quizzes = teacher_quizzes["quizzes"] if isinstance(teacher_quizzes, dict) else teacher_quizzes
+        self.assertTrue(any(q["id"] == "Q-%d" % draft.id for q in teacher_quizzes))
+
+        # Sending publishes it and notifies every student enrolled in the course.
+        Notification.objects.all().delete()
+        res = teacher_client.post("/api/quizzes/%d/send/" % draft.id, {}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["notified"], 1)
+        draft.refresh_from_db()
+        self.assertTrue(draft.active)
+        self.assertGreater(draft.sent_at, 0)
+
+        student_quizzes = self.client.get("/api/quizzes/").json()
+        student_quizzes = student_quizzes["quizzes"] if isinstance(student_quizzes, dict) else student_quizzes
+        self.assertEqual(len(student_quizzes), 2)
+        notif = Notification.objects.filter(user=self.student, kind="quiz").get()
+        self.assertIn("Draft Quiz", notif.text)
+
+        # Sending again does not duplicate notifications.
+        Notification.objects.all().delete()
+        teacher_client.post("/api/quizzes/%d/send/" % draft.id, {}, format="json")
+        self.assertFalse(Notification.objects.filter(user=self.student, kind="quiz").exists())
+
+    def test_quiz_belongs_to_course_and_is_reusable_by_course_students(self):
+        Admission.objects.create(user=self.student, code="NQ-QZ1", course="Tajweed")
+        other_student = make_user("quiz-other-course@example.com", "student", "Other Course")
+        other_client = APIClient()
+        other_client.force_authenticate(other_student)
+        Admission.objects.create(user=other_student, code="NQ-QZ2", course="Qaida")
+        same_course_student = make_user("quiz-same-course@example.com", "student", "Same Course")
+        same_client = APIClient()
+        same_client.force_authenticate(same_course_student)
+        Admission.objects.create(user=same_course_student, code="NQ-QZ3", course="Tajweed")
+
+        def quiz_list(client):
+            data = client.get("/api/quizzes/").json()
+            return data["quizzes"] if isinstance(data, dict) else data
+        self.assertEqual(len(quiz_list(self.client)), 1)
+        self.assertEqual(len(quiz_list(other_client)), 0)
+        self.assertEqual(len(quiz_list(same_client)), 1)
+
+        self.client.post("/api/quizzes/%d/submit/" % self.quiz.id,
+                         {"answers": [1, 0]}, format="json")
+        same_client.post("/api/quizzes/%d/submit/" % self.quiz.id,
+                         {"answers": [1, 1]}, format="json")
+        self.assertEqual(Attempt.objects.filter(quiz=self.quiz).count(), 2)
+        self.assertEqual(same_client.get("/api/attempts/").json()["attempts"][0]["score"], 1)
+
+    def test_teacher_sees_only_course_quizzes_and_own_students_graded_quizzes(self):
+        teacher = make_user("quiz-teacher@example.com", "teacher", "Quiz Teacher")
+        teacher_client = APIClient()
+        teacher_client.force_authenticate(teacher)
+        Quiz.objects.create(title="Qaida Basics", course="Qaida", by="Teacher",
+                            questions=[{"q": "One?", "choices": ["A", "B"], "answer": 0}])
+        mine = Admission.objects.create(
+            user=self.student, code="NQ-QZ1", course="Tajweed", teacher=teacher.name)
+        other_student = make_user("quiz-other@example.com", "student", "Other Student")
+        other = Admission.objects.create(
+            user=other_student, code="NQ-QZ2", course="Tajweed", teacher="Someone Else")
+        self.client.post("/api/quizzes/%d/submit/" % self.quiz.id,
+                         {"studentId": mine.code, "answers": [1, 0]}, format="json")
+        other_client = APIClient()
+        other_client.force_authenticate(other_student)
+        other_client.post("/api/quizzes/%d/submit/" % self.quiz.id,
+                          {"studentId": other.code, "answers": [0, 0]}, format="json")
+
+        visible_data = teacher_client.get("/api/quizzes/").json()
+        visible_quizzes = visible_data["quizzes"] if isinstance(visible_data, dict) else visible_data
+        self.assertEqual([q["course"] for q in visible_quizzes], ["Tajweed"])
+
+        res = teacher_client.get("/api/attempts/")
+        self.assertEqual(res.status_code, 200)
+        attempts = res.json()["attempts"]
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["studentId"], "NQ-QZ1")
+        self.assertEqual(attempts[0]["studentName"], "Quiz Student")
+        self.assertEqual(attempts[0]["quizTitle"], "Tajweed Basics")
+        self.assertEqual(attempts[0]["course"], "Tajweed")
+        self.assertEqual(attempts[0]["score"], 2)
+        self.assertEqual(attempts[0]["total"], 2)
+
+
+class BulkFeeTests(TestCase):
+    def setUp(self):
+        self.admin = make_user("fee-admin@example.com", "admin", "Fee Admin")
+        self.teacher = make_user("fee-teacher@example.com", "teacher", "Fee Teacher")
+        self.admin_client = APIClient()
+        self.admin_client.force_authenticate(self.admin)
+        self.a1 = Admission.objects.create(
+            user=make_user("fee-a1@example.com", "student", "A One"),
+            code="NQ-F1", course="Tajweed", paid=True)
+        self.a2 = Admission.objects.create(
+            user=make_user("fee-a2@example.com", "student", "A Two"),
+            code="NQ-F2", course="Tajweed", paid=True)
+        self.a3 = Admission.objects.create(
+            user=make_user("fee-a3@example.com", "student", "A Three"),
+            code="NQ-F3", course="Qaida", paid=True)
+
+    def test_course_filter_creates_one_fee_per_student(self):
+        res = self.admin_client.post("/api/invoices/bulk/", {
+            "title": "Absence fine", "amount": 20,
+            "audience": "course", "course": "tajweed",
+        }, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["created"], 2)
+        self.assertEqual(
+            sorted(v["studentId"] for v in res.json()["invoices"]),
+            ["NQ-F1", "NQ-F2"])
+        self.assertTrue(all(v["title"] == "Absence fine" for v in res.json()["invoices"]))
+
+    def test_selected_students_filter(self):
+        res = self.admin_client.post("/api/invoices/bulk/", {
+            "title": "Book fine", "amount": 10,
+            "audience": "students", "studentIds": ["NQ-F3"],
+        }, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["created"], 1)
+        self.assertEqual(res.json()["invoices"][0]["studentId"], "NQ-F3")
+
+    def test_teacher_cannot_create_bulk_fees(self):
+        client = APIClient()
+        client.force_authenticate(self.teacher)
+        res = client.post("/api/invoices/bulk/", {
+            "title": "Fine", "amount": 10, "audience": "all",
+        }, format="json")
+        self.assertEqual(res.status_code, 403)
+        self.assertEqual(Invoice.objects.count(), 0)

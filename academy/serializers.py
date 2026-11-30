@@ -741,6 +741,7 @@ class QuizSerializer(serializers.ModelSerializer):
         data = super().to_representation(obj)
         data["id"] = "Q-%d" % obj.id
         data["createdTs"] = ms(obj.created_at)
+        data["sentTs"] = obj.sent_at or 0
         return data
 
 
@@ -755,6 +756,7 @@ class QuizPublicSerializer(serializers.ModelSerializer):
         data = super().to_representation(obj)
         data["id"] = "Q-%d" % obj.id
         data["createdTs"] = ms(obj.created_at)
+        data["sentTs"] = obj.sent_at or 0
         data["questions"] = [
             {k: v for k, v in q.items() if k != "answer"}
             for q in (data.get("questions") or [])
@@ -768,14 +770,24 @@ class AttemptSerializer(serializers.ModelSerializer):
         fields = ["id", "quiz", "student_code", "score", "total", "created_at"]
 
     def to_representation(self, obj):
+        student_name = obj.user.name
+        if obj.student_code:
+            adm = Admission.objects.filter(code=obj.student_code).values_list(
+                "user__name", flat=True).first()
+            if adm:
+                student_name = adm
         return {
             "id": "A-%d" % obj.id,
             "quizId": "Q-%d" % obj.quiz_id,
+            "quizTitle": obj.quiz.title if obj.quiz_id else "",
+            "course": obj.quiz.course if obj.quiz_id else "",
             "studentId": obj.student_code or "",
+            "studentName": student_name,
             "by": "u-%d" % obj.user_id,
             "score": obj.score,
             "total": obj.total,
             "ts": ms(obj.created_at),
+            "quizTs": ms(obj.quiz.created_at) if obj.quiz_id else 0,
         }
 
 

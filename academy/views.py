@@ -2,6 +2,7 @@
 import secrets
 from datetime import datetime, timedelta, timezone as dt_timezone
 
+from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
 from rest_framework import serializers, status, viewsets
@@ -160,6 +161,23 @@ def owns_reg(user, code):
     return False
 
 
+def teacher_student_codes(user):
+    """Student codes a teacher may see: assigned admissions plus lesson history."""
+    if not user or getattr(user, "role", None) != "teacher":
+        return set()
+    names = {user.name}
+    try:
+        names.add(user.profile.display_name())
+    except Exception:
+        pass
+    codes = set(Admission.objects.filter(teacher__in=names).values_list("code", flat=True))
+    codes.update(
+        Lesson.objects.filter(teacher=user).exclude(student_code="")
+        .values_list("student_code", flat=True)
+    )
+    return codes
+
+
 def my_admission(user, course=None):
     qs = Admission.objects.filter(Q(user=user) | Q(parent=user)).order_by("-created_at")
     wanted = str(course or "").strip().casefold()
@@ -187,6 +205,28 @@ def teacher_profile_courses(prof):
     return {norm_text(c.name) for c in prof.courses.all()} | {
         norm_text(c.slug) for c in prof.courses.all()
     }
+
+
+def quiz_courses_for(user):
+    """Raw course names this user may see quizzes for; None means all."""
+    if user.role == "admin" or user.is_staff:
+        return None
+    if user.role == "teacher":
+        codes = teacher_student_codes(user)
+        names = set(Admission.objects.filter(code__in=codes).values_list("course", flat=True))
+        names.update(Quiz.objects.filter(by=user.name).exclude(course="")
+                     .values_list("course", flat=True))
+        try:
+            prof = user.profile
+            names.update(c.name for c in prof.courses.all())
+        except Exception:
+            pass
+        return {n for n in names if n}
+    scope = Q(user=user) | Q(parent=user)
+    if user.email:
+        scope |= Q(email=user.email)
+    qs = Admission.objects.filter(scope).exclude(course="")
+    return set(qs.values_list("course", flat=True))
 
 
 def resolve_teacher(name):
@@ -1136,7 +1176,9 @@ class AdmissionViewSet(viewsets.ModelViewSet):
             return Response({"error": "forbidden"}, status=403)
         return Response({"ok": True, "progress": {
             "sabaq": adm.sabaq, "sabqi": adm.sabqi, "manzil": adm.manzil,
-            "attendance": adm.attendance, "note": adm.notes}})
+            "attendance": adm.attendance, "note": adm.notes,
+            "quizTitle": adm.quiz_title, "quizScore": adm.quiz_score,
+            "quizTotal": adm.quiz_total, "quizAt": adm.quiz_at}})
 
     @action(detail=False, methods=["post"], permission_classes=[IsTeacherOrAdmin])
     def update_progress(self, request):
@@ -2553,7 +2595,19 @@ class QuizViewSet(viewsets.ModelViewSet):
         return [IsTeacherOrAdmin()]
 
     def get_queryset(self):
-        return super().get_queryset().filter(active=True)
+        qs = super().get_queryset()
+        u = self.request.user
+        staff = u.role == "admin" or u.is_staff
+        teacher = u.role == "teacher"
+        if not (staff or teacher):
+            qs = qs.filter(active=True)
+        courses = quiz_courses_for(u)
+        if courses is None:
+            return qs
+        scope = Q(course="")
+        for name in courses:
+            scope |= Q(course__iexact=name)
+        return qs.filter(scope)
 
     def get_serializer_class(self):
         u = self.request.user
@@ -2564,6 +2618,9 @@ class QuizViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         d = self.request.data
+        course = str(d.get("course") or "").strip()
+        if not course:
+            raise serializers.ValidationError("course_required")
         qs = d.get("questions", [])
         if not isinstance(qs, list) or not (1 <= len(qs) <= 30):
             raise serializers.ValidationError("bad_questions")
@@ -2580,7 +2637,42 @@ class QuizViewSet(viewsets.ModelViewSet):
             if ans < 0 or ans >= len(ch):
                 raise serializers.ValidationError("bad_answer")
             clean.append({"q": text, "choices": [str(c)[:200] for c in ch], "answer": ans})
-        serializer.save(questions=clean, by=self.request.user.name)
+        serializer.save(questions=clean, active=False, by=self.request.user.name)
+
+    def perform_update(self, serializer):
+        course = str(self.request.data.get("course") or serializer.instance.course or "").strip()
+        if not course:
+            raise serializers.ValidationError("course_required")
+        # Visibility changes go through send(), which also notifies the course.
+        serializer.validated_data.pop("active", None)
+        serializer.save()
+
+    @action(detail=True, methods=["post"], permission_classes=[IsTeacherOrAdmin])
+    def send(self, request, pk=None):
+        """Release a draft quiz to every student enrolled in its course."""
+        quiz = self.get_object()
+        first_send = not quiz.active or not quiz.sent_at
+        quiz.active = True
+        if not quiz.sent_at:
+            quiz.sent_at = ms_now()
+        quiz.save(update_fields=["active", "sent_at"])
+        notified = 0
+        if first_send:
+            adms = (Admission.objects.all() if not quiz.course else
+                    Admission.objects.filter(course__iexact=quiz.course))
+            users = {}
+            for adm in adms.select_related("user"):
+                if adm.user_id and adm.user_id not in users:
+                    users[adm.user_id] = adm.user
+            label = quiz.title[:80]
+            for user in users.values():
+                notify(user, "quiz", "New quiz to solve: %s (%s)." %
+                       (label, quiz.course or "General"))
+            notified = len(users)
+            notify_admins("quiz", "Quiz sent to %d student(s): %s." % (notified, label))
+        return Response({
+            "ok": True, "active": True, "notified": notified, "sentTs": quiz.sent_at,
+        })
 
     @action(detail=True, methods=["post"])
     def submit(self, request, pk=None):
@@ -2594,11 +2686,15 @@ class QuizViewSet(viewsets.ModelViewSet):
                 return Response({"error": "forbidden"}, status=403)
         elif me.role not in ("admin", "student"):
             return Response({"error": "forbidden"}, status=403)
-        target = me
-        if student_code:
-            adm = reg_owner(student_code)
+        adm = reg_owner(student_code) if student_code else None
+        if not adm and me.role == "student":
+            mine = Admission.objects.filter(user=me)
+            adm = mine.filter(course__iexact=quiz.course).order_by("-id").first()
+            if not adm:
+                adm = mine.order_by("-id").first()
             if adm:
-                target = adm.user
+                student_code = adm.code
+        target = adm.user if adm else me
         answers = request.data.get("answers", [])
         if not isinstance(answers, list):
             return Response({"error": "bad_answers"}, status=400)
@@ -2612,7 +2708,18 @@ class QuizViewSet(viewsets.ModelViewSet):
         total = len(quiz.questions)
         Attempt.objects.create(quiz=quiz, user=target, student_code=student_code,
                                answers=answers[:30], score=score, total=total)
-        return Response({"ok": True, "score": score, "total": total})
+        if adm:
+            adm.quiz_title = quiz.title[:200]
+            adm.quiz_score = score
+            adm.quiz_total = total
+            adm.quiz_at = ms_now()
+            adm.save(update_fields=["quiz_title", "quiz_score", "quiz_total", "quiz_at"])
+            notify(adm.user, "progress",
+                   "Quiz graded: %s — %d/%d." % (quiz.title[:80], score, total))
+        return Response({
+            "ok": True, "score": score, "total": total,
+            "studentId": student_code, "progressUpdated": bool(adm),
+        })
 
 
 class AttemptViewSet(viewsets.ReadOnlyModelViewSet):
@@ -2623,12 +2730,16 @@ class AttemptViewSet(viewsets.ReadOnlyModelViewSet):
         u = self.request.user
         qs = super().get_queryset()
         code = self.request.query_params.get("student_code") or self.request.query_params.get("studentId")
+        staff = u.role == "admin" or u.is_staff
+        teacher_codes = teacher_student_codes(u)
         if code:
-            if u.role != "admin" and not owns_reg(u, code):
+            if not staff and not owns_reg(u, code) and code not in teacher_codes:
                 return qs.none()
             qs = qs.filter(student_code=code)
-        if u.role == "admin" or u.is_staff:
-            return qs[:50]
+        if staff:
+            return qs[:100]
+        if teacher_codes:
+            return qs.filter(student_code__in=teacher_codes)[:100]
         return qs.filter(Q(user=u) | Q(user__parent=u))[:50]
 
     def list(self, request, *args, **kwargs):
@@ -2761,6 +2872,8 @@ class InvoiceViewSet(viewsets.ModelViewSet):
     lookup_url_kwarg = "pk"
 
     def get_permissions(self):
+        if self.action == "bulk":
+            return [IsAdmin()]
         if self.action in ("create", "update", "partial_update", "destroy", "pay"):
             return [IsTeacherOrAdmin()]
         return [IsAuthenticated()]
@@ -2788,9 +2901,6 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             policy.apply_unpaid_enforcement()
         except Exception:
             pass
-        return super().list(request, *args, **kwargs)
-
-    def list(self, request, *args, **kwargs):
         return Response({"ok": True, "invoices": InvoiceSerializer(self.get_queryset(), many=True).data})
 
     @action(detail=False, methods=["post"], permission_classes=[IsTeacherOrAdmin])
@@ -2858,6 +2968,73 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             inv.save()
             notify(adm.user, "fee", "New fee: %s $%s for %s." % (inv.title, inv.amount, adm.user.name))
         return Response({"ok": True, "invoice": InvoiceSerializer(inv).data})
+
+    @action(detail=False, methods=["post"], permission_classes=[IsAdmin])
+    def bulk(self, request):
+        """Create one fee voucher for a filtered group of students."""
+        d = request.data
+        me = request.user
+        title = str(d.get("title") or "").strip()[:120] or "Fee"
+        try:
+            amount = max(1, min(10000, int(d.get("amount") or 0)))
+        except (TypeError, ValueError):
+            return Response({"error": "bad_amount"}, status=400)
+        try:
+            due_ts = int(d.get("dueTs") or (ms_now() + 7 * 86400000))
+        except (TypeError, ValueError):
+            due_ts = ms_now() + 7 * 86400000
+        note = str(d.get("note") or "")[:300]
+
+        audience = str(d.get("audience") or "all").lower()
+        if audience not in ("all", "course", "unpaid", "terminated", "students"):
+            return Response({"error": "bad_audience"}, status=400)
+        status_filter = str(d.get("status") or "any").lower()
+        if status_filter not in ("any", "active", "terminated"):
+            return Response({"error": "bad_status"}, status=400)
+        course = str(d.get("course") or "").strip()[:60]
+        if audience == "course" and not course:
+            return Response({"error": "course_required"}, status=400)
+        codes = d.get("studentIds") or []
+        if not isinstance(codes, list):
+            codes = []
+        codes = [str(x)[:40] for x in codes if x][:200]
+        if audience == "students" and not codes:
+            return Response({"error": "students_required"}, status=400)
+
+        qs = Admission.objects.all()
+        if audience == "course":
+            qs = qs.filter(course__iexact=course)
+        elif audience == "unpaid":
+            qs = qs.filter(
+                Q(paid=False) | Q(invoices__status__in=("unpaid", "pending_cash"))
+            ).distinct()
+        elif audience == "terminated":
+            qs = qs.filter(access_status="terminated")
+        elif audience == "students":
+            qs = qs.filter(code__in=codes)
+        if status_filter == "active":
+            qs = qs.filter(access_status="active")
+        elif status_filter == "terminated":
+            qs = qs.filter(access_status="terminated")
+        admissions = list(qs.order_by("code")[:200])
+        if not admissions:
+            return Response({"error": "no_students"}, status=400)
+
+        created = []
+        with transaction.atomic():
+            for adm in admissions:
+                inv = Invoice.objects.create(
+                    student=adm.user, student_code=adm.code, student_uid=adm.user_id,
+                    title=title, amount=amount, due_ts=due_ts, note=note, by=me.name)
+                created.append(inv)
+                notify(adm.user, "fee", "New fee: %s $%s." % (title, amount))
+        notify_admins("fee", "Created %d fee vouchers: %s ($%s)."
+                      % (len(created), title, amount))
+        return Response({
+            "ok": True,
+            "created": len(created),
+            "invoices": InvoiceSerializer(created, many=True).data,
+        })
 
     @action(detail=True, methods=["post"])
     def request_cash(self, request, pk=None):
