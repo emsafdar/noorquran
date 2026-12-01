@@ -1,8 +1,9 @@
 """Shared package timetable, invoice, and access-policy helpers.
 
-The frontend can enter the package/class flow from signup, add-child, the
-Availability card, and admin admission editing. Keeping the lock, schedule,
-voucher, and unpaid-access rules here prevents those entry points from drifting.
+Registration creates a bare admission; packages are selected later from the
+Availability card, with admin admission editing as an override. Keeping the
+lock, schedule, voucher, and unpaid-access rules here prevents those entry
+points from drifting.
 """
 from datetime import datetime, time, timedelta, timezone as dt_timezone
 from django.db.models import Q

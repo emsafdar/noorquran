@@ -8,6 +8,7 @@ from datetime import timedelta
 from asgiref.sync import async_to_sync
 from channels.routing import URLRouter
 from channels.testing import WebsocketCommunicator
+from django.core.cache import cache
 from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
@@ -281,6 +282,7 @@ class StudentOnboardingTests(TestCase):
 
 class SignupPackageFlowTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.course = Course.objects.create(name="Noorani Qaida", slug="qaida", fee=20)
         self.pkg = Package.objects.create(name="Starter", slug="starter", price=30, duration_min=30, course=self.course)
         self.teacher = make_user("t@example.com","teacher","Teacher One")
@@ -316,6 +318,66 @@ class SignupPackageFlowTests(TestCase):
         self.assertEqual(cr.package_mode, "custom")
         self.assertEqual(cr.slots.count(), 3)
         self.assertEqual(Invoice.objects.filter(student_code=adm.code).count(), 0)
+
+    def test_signup_without_package_defers_selection_to_availability(self):
+        c = APIClient()
+        res = c.post("/api/auth/family-signup/", {
+            "kind": "self", "name": "No Package", "email": "nopkg@example.com",
+            "password": "secret12", "course": self.course.name,
+        }, format="json")
+        self.assertEqual(res.status_code, 200)
+        st = res.json()["students"][0]
+        self.assertEqual(st["packageMode"], "")
+        self.assertFalse(st["invoiceRef"])
+        adm = Admission.objects.get(code=st["id"])
+        self.assertIsNone(adm.package_id)
+        self.assertEqual(adm.package_mode, "")
+        self.assertFalse(ClassRequest.objects.filter(admission=adm).exists())
+        self.assertFalse(Invoice.objects.filter(student_code=adm.code).exists())
+
+    def test_family_and_add_child_without_package_create_bare_admissions(self):
+        c = APIClient()
+        res = c.post("/api/auth/family-signup/", {
+            "kind": "family", "name": "Parent", "email": "parent-nopkg@example.com",
+            "password": "secret12",
+            "kids": [{"name": "Kid A", "course": self.course.name, "password": "kid1234"}],
+        }, format="json")
+        self.assertEqual(res.status_code, 200)
+        st = res.json()["students"][0]
+        self.assertFalse(st["invoiceRef"])
+        adm = Admission.objects.get(code=st["id"])
+        self.assertFalse(ClassRequest.objects.filter(admission=adm).exists())
+
+        parent = User.objects.get(email="parent-nopkg@example.com")
+        c.force_authenticate(parent)
+        add = c.post("/api/auth/add-child/", {
+            "name": "Kid B", "course": self.course.name, "password": "kid5678",
+        }, format="json")
+        self.assertEqual(add.status_code, 200)
+        child = add.json()["student"]
+        self.assertFalse(child["invoiceRef"])
+        child_adm = Admission.objects.get(code=child["id"])
+        self.assertEqual(child_adm.package_mode, "")
+        self.assertFalse(ClassRequest.objects.filter(admission=child_adm).exists())
+
+    def test_package_can_be_selected_after_registration(self):
+        c = APIClient()
+        signup = c.post("/api/auth/family-signup/", {
+            "kind": "self", "name": "Later Package", "email": "later@example.com",
+            "password": "secret12", "course": self.course.name,
+        }, format="json")
+        self.assertEqual(signup.status_code, 200)
+        student = User.objects.get(email="later@example.com")
+        c.force_authenticate(student)
+        res = c.post("/api/class_requests/", {
+            "course": self.course.name, "package": self.pkg.slug,
+            "preference": "any", "slots": [],
+        }, format="json")
+        self.assertEqual(res.status_code, 201)
+        self.assertTrue(res.json().get("invoice"))
+        adm = Admission.objects.get(code=signup.json()["students"][0]["id"])
+        self.assertEqual(adm.package_id, self.pkg.pk)
+        self.assertTrue(Invoice.objects.filter(student_code=adm.code, status="unpaid").exists())
 
 
 class PaymentJoinGateTests(TestCase):

@@ -372,6 +372,19 @@ def setup_admission_package(adm, course_name, package_id=None, custom=False, cus
     return {"admission": adm, "request": req, "invoice": inv, "teachers": teachers, "lesson": first_lesson}, None
 
 
+def setup_bare_admission(adm, course_name):
+    """Create an admission without a package; selection happens in Availability."""
+    course = resolve_course(course_name) or Course.objects.filter(
+        name__iexact=str(course_name or "").strip()).first()
+    adm.course = course.name if course else str(course_name or adm.course or "")[:60]
+    adm.package = None
+    adm.package_mode = ""
+    adm.package_snapshot = {}
+    adm.custom_slots = []
+    adm.save()
+    return {"admission": adm, "request": None, "invoice": None}, None
+
+
 def teacher_login_name(user):
     prof = getattr(user, "profile", None)
     return user.name
@@ -446,11 +459,9 @@ class FamilySignupView(APIView):
             for kid in kids:
                 course = (kid.get("course") or "")[:60] or "Noorani Qaida"
                 args = self._pkg_args(kid)
-                if not args["custom"] and not args["package_id"]:
-                    return Response({"error": "package_required"}, status=400)
                 if args["custom"] and len(normalize_custom_slots(args["custom_slots"], args["duration_min"] or 30)) < 3:
                     return Response({"error": "custom_slots_required"}, status=400)
-                if not args["custom"] and not resolve_package(args["package_id"], course):
+                if args["package_id"] and not args["custom"] and not resolve_package(args["package_id"], course):
                     return Response({"error": "bad_package"}, status=400)
             parent = User.objects.create_user(
                 email=pemail, password=password, name=pname,
@@ -469,8 +480,6 @@ class FamilySignupView(APIView):
             return Response({"error": "email_taken"}, status=400)
         course = (request.data.get("course") or "")[:60] or "Noorani Qaida"
         args = self._pkg_args(request.data)
-        if not args["custom"] and not args["package_id"]:
-            return Response({"error": "package_required"}, status=400)
         if args["custom"]:
             norm = normalize_custom_slots(args["custom_slots"], args["duration_min"] or 30)
             ts_n = 0
@@ -482,7 +491,7 @@ class FamilySignupView(APIView):
                 if v >= now_ms + 1800000: ts_n += 1
             if len(norm) < 3 and ts_n < 3:
                 return Response({"error": "custom_slots_required"}, status=400)
-        if not args["custom"] and not resolve_package(args["package_id"], course):
+        if args["package_id"] and not args["custom"] and not resolve_package(args["package_id"], course):
             return Response({"error": "bad_package"}, status=400)
         user = User.objects.create_user(
             email=email, password=password, name=name,
@@ -491,7 +500,12 @@ class FamilySignupView(APIView):
             user=user, phone=user.phone, email=email, course=course,
             age=(request.data.get("age") or "")[:10],
             gender=(request.data.get("gender") or "")[:16])
-        pkg_result, err = setup_admission_package(adm, course, **args)
+        if args["custom"] or args["package_id"]:
+            pkg_result, err = setup_admission_package(adm, course, **args)
+        else:
+            pkg_result, err = setup_bare_admission(adm, course)
+            notify_admins("admission", "New student registration: %s (%s, %s). Package not selected yet."
+                          % (name, adm.code, adm.course or "course"))
         if err:
             user.delete()
             return Response({"error": err}, status=400)
@@ -519,7 +533,10 @@ class FamilySignupView(APIView):
             course=course, age=(kid.get("age") or "")[:10],
             gender=(kid.get("gender") or "")[:16])
         args = self._pkg_args(kid)
-        pkg_result, err = setup_admission_package(adm, course, **args)
+        if args["custom"] or args["package_id"]:
+            pkg_result, err = setup_admission_package(adm, course, **args)
+        else:
+            pkg_result, err = setup_bare_admission(adm, course)
         if err:
             user.delete()
             return {"error": err, "name": name}
@@ -552,11 +569,9 @@ class AddChildView(APIView):
         package_id = request.data.get("package") or request.data.get("packageId")
         custom_slots = request.data.get("customSlots") or request.data.get("slots") or []
         duration_min = request.data.get("durationMin") or request.data.get("durMin")
-        if not custom and not package_id:
-            return Response({"error": "package_required"}, status=400)
         if custom and len(normalize_custom_slots(custom_slots, duration_min or 30)) < 3:
             return Response({"error": "custom_slots_required"}, status=400)
-        if not custom and not resolve_package(package_id, course):
+        if package_id and not custom and not resolve_package(package_id, course):
             return Response({"error": "bad_package"}, status=400)
         email = ("%s+%s@child.local" % (request.user.email.split("@")[0],
                                         secrets.token_hex(3))).lower()
@@ -568,9 +583,12 @@ class AddChildView(APIView):
             phone=request.user.phone, course=course,
             age=(request.data.get("age") or "")[:10],
             gender=(request.data.get("gender") or "")[:16])
-        pkg_result, err = setup_admission_package(adm, course, package_id=package_id,
-                                                  custom=custom, custom_slots=custom_slots,
-                                                  duration_min=duration_min)
+        if custom or package_id:
+            pkg_result, err = setup_admission_package(adm, course, package_id=package_id,
+                                                      custom=custom, custom_slots=custom_slots,
+                                                      duration_min=duration_min)
+        else:
+            pkg_result, err = setup_bare_admission(adm, course)
         if err:
             user.delete()
             return Response({"error": err}, status=400)
