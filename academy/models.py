@@ -117,6 +117,38 @@ class TeacherProfile(models.Model):
         return "Profile of %s" % self.display_name()
 
 
+class TeacherProfileChange(models.Model):
+    """A teacher's proposed profile edits, held until an admin approves them."""
+
+    STATUS_CHOICES = [
+        ("open", "Open"),
+        ("approved", "Approved"),
+        ("rejected", "Rejected"),
+        ("superseded", "Superseded"),
+    ]
+    user = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="profile_changes")
+    name = models.CharField(max_length=80)
+    phone = models.CharField(max_length=30, blank=True, default="")
+    spec = models.CharField(max_length=120, blank=True, default="")
+    exp = models.CharField(max_length=40, blank=True, default="")
+    edu = models.CharField(max_length=120, blank=True, default="")
+    lang = models.CharField(max_length=80, blank=True, default="")
+    tag = models.CharField(max_length=80, blank=True, default="")
+    gender = models.CharField(max_length=16, blank=True, default="")
+    subjects = models.CharField(max_length=200, blank=True, default="")
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default="open")
+    note = models.CharField(max_length=300, blank=True, default="")
+    decided_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return "%s profile change (%s)" % (self.name or self.user, self.status)
+
+
 class Package(models.Model):
     """Monthly fee plan shown on Home (distinct from courses)."""
 

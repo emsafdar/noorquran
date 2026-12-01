@@ -32,6 +32,7 @@ from .models import (
     Step,
     TeacherInterest,
     TeacherProfile,
+    TeacherProfileChange,
     User,
 )
 
@@ -123,6 +124,38 @@ class TeacherProfileSerializer(serializers.ModelSerializer):
             "courses": courses,
             "active": bool(obj.active),
             "ownerUid": uid_of_id(obj.user_id),
+        }
+
+
+class TeacherProfileChangeSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = TeacherProfileChange
+        fields = [
+            "id", "user", "name", "phone", "spec", "exp", "edu", "lang", "tag",
+            "gender", "subjects", "status", "note", "created_at", "decided_at",
+        ]
+
+    def to_representation(self, obj):
+        prof = None
+        if obj.user_id:
+            prof = TeacherProfile.objects.filter(user_id=obj.user_id).first()
+        return {
+            "id": "PC-%d" % obj.id,
+            "teacherId": ("t-%d" % prof.id) if prof else "",
+            "userId": uid_of_id(obj.user_id),
+            "name": obj.name or "",
+            "phone": obj.phone or "",
+            "spec": obj.spec or "",
+            "exp": obj.exp or "",
+            "edu": obj.edu or "",
+            "lang": obj.lang or "",
+            "tag": obj.tag or "",
+            "gender": obj.gender or "",
+            "subjects": obj.subjects or "",
+            "status": obj.status,
+            "note": obj.note or "",
+            "ts": ms(obj.created_at),
+            "decidedAt": ms(obj.decided_at),
         }
 
 

@@ -17,7 +17,7 @@ from rest_framework.test import APIClient
 from .models import (
     AccountRequest, Admission, Attempt, Cert, ClassRequest, ClassSlot, Course, Invoice,
     Lesson, Notification, Package, PackageSlot, Quiz, TeacherInterest, TeacherProfile,
-    User,
+    TeacherProfileChange, User,
 )
 from .access import user_can_join_lesson
 from .routing import websocket_urlpatterns
@@ -72,6 +72,95 @@ class TeacherApplyTests(TestCase):
                           {"approve": True, "role": "teacher"}, format="json")
         self.assertEqual(res.status_code, 400)
         self.assertFalse(User.objects.filter(email="ayesha@example.com").exists())
+
+
+class TeacherProfileApprovalTests(TestCase):
+    def setUp(self):
+        self.teacher = make_user(
+            "teacher@example.com", "teacher", "Old Name", phone="+923001111111")
+        self.profile = TeacherProfile.objects.create(
+            user=self.teacher, name="Old Name", spec="Old specialty", active=True)
+        self.admin = make_user("admin@example.com", "admin", "Admin", is_staff=True)
+        self.client = APIClient()
+        self.client.force_authenticate(self.teacher)
+
+    def test_teacher_save_stages_changes_without_mutating_approved_profile(self):
+        res = self.client.put("/api/teachers/mine/", {
+            "name": "New Name", "phone": "+923002222222", "spec": "New specialty",
+        }, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.json()["pending"])
+        change = TeacherProfileChange.objects.get(user=self.teacher, status="open")
+        self.assertEqual(change.name, "New Name")
+        self.assertEqual(change.phone, "+923002222222")
+
+        self.teacher.refresh_from_db()
+        self.profile.refresh_from_db()
+        self.assertEqual(self.teacher.name, "Old Name")
+        self.assertEqual(self.teacher.phone, "+923001111111")
+        self.assertEqual(self.profile.spec, "Old specialty")
+
+    def test_direct_update_profile_route_also_requires_approval(self):
+        res = self.client.post("/api/auth/update-profile/", {
+            "name": "Another Name", "phone": "+923003333333",
+        }, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.teacher.refresh_from_db()
+        self.assertEqual(self.teacher.name, "Old Name")
+        self.assertEqual(self.teacher.phone, "+923001111111")
+        self.assertTrue(TeacherProfileChange.objects.filter(
+            user=self.teacher, status="open", name="Another Name").exists())
+
+    def test_new_request_supersedes_the_previous_open_request(self):
+        self.client.put("/api/teachers/mine/", {
+            "name": "First", "phone": "+923004444444",
+        }, format="json")
+        self.client.put("/api/teachers/mine/", {
+            "name": "Second", "phone": "+923005555555",
+        }, format="json")
+        self.assertEqual(TeacherProfileChange.objects.filter(
+            user=self.teacher, status="open").count(), 1)
+        self.assertTrue(TeacherProfileChange.objects.filter(
+            user=self.teacher, status="superseded", name="First").exists())
+
+    def test_admin_approval_applies_every_field_and_notifies_teacher(self):
+        self.client.put("/api/teachers/mine/", {
+            "name": "Approved Name", "phone": "+923006666666",
+            "spec": "Tajweed", "exp": "8 years", "edu": "Al-Azhar",
+            "lang": "Urdu, English", "tag": "Qari", "gender": "Male",
+            "subjects": "Noorani Qaida, Tajweed",
+        }, format="json")
+        admin_client = APIClient()
+        admin_client.force_authenticate(self.admin)
+        listing = admin_client.get("/api/teachers/profile_changes/").json()
+        self.assertEqual(listing["total"], 1)
+        change = listing["changes"][0]
+
+        res = admin_client.post(
+            "/api/teachers/%s/decide_change/" % change["teacherId"],
+            {"approve": True}, format="json")
+        self.assertEqual(res.status_code, 200)
+
+        self.teacher.refresh_from_db()
+        self.profile.refresh_from_db()
+        self.assertEqual(self.teacher.name, "Approved Name")
+        self.assertEqual(self.teacher.phone, "+923006666666")
+        self.assertEqual(self.profile.spec, "Tajweed")
+        self.assertEqual(self.profile.exp, "8 years")
+        self.assertTrue(TeacherProfileChange.objects.get(
+            pk=change["id"].replace("PC-", "")).status == "approved")
+        self.assertTrue(Notification.objects.filter(
+            user=self.teacher, kind="approval").exists())
+
+    def test_non_admin_cannot_review_or_decide_profile_changes(self):
+        self.client.put("/api/teachers/mine/", {
+            "name": "New Name", "phone": "+923002222222",
+        }, format="json")
+        self.assertEqual(self.client.get("/api/teachers/profile_changes/").status_code, 403)
+        res = self.client.post(
+            "/api/teachers/%d/decide_change/" % self.profile.pk,
+            {"approve": True}, format="json")
+        self.assertIn(res.status_code, (403, 404))
 
 
 class TeacherCourseAssignmentTests(TestCase):

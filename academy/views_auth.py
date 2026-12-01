@@ -48,6 +48,7 @@ from .models import (
     Slot,
     Step,
     TeacherProfile,
+    TeacherProfileChange,
     User,
 )
 from .emailer import EmailDeliveryError, send_password_reset_email
@@ -77,6 +78,7 @@ from .serializers import (
     SettingsSerializer,
     SlotSerializer,
     StepSerializer,
+    TeacherProfileChangeSerializer,
     TeacherProfileSerializer,
     UserSerializer,
 )
@@ -101,6 +103,86 @@ def notify(user, kind, text):
 def notify_admins(kind, text):
     for u in User.objects.filter(role="admin", is_active=True):
         notify(u, kind, text)
+
+
+TEACHER_PROFILE_FIELDS = (
+    "name", "phone", "spec", "exp", "edu", "lang", "tag", "gender", "subjects"
+)
+TEACHER_PROFILE_LIMITS = {
+    "name": 80, "phone": 30, "spec": 120, "exp": 40, "edu": 120,
+    "lang": 80, "tag": 80, "gender": 16, "subjects": 200,
+}
+
+
+def current_teacher_profile_values(user):
+    """Approved values currently shown in the teacher's public record."""
+    prof = TeacherProfile.objects.filter(user=user).first()
+    values = {"name": user.name or "", "phone": user.phone or ""}
+    for field in TEACHER_PROFILE_FIELDS[2:]:
+        values[field] = getattr(prof, field, "") if prof else ""
+    return values
+
+
+def proposed_teacher_profile_values(user, data):
+    data = data if isinstance(data, dict) else {}
+    current = current_teacher_profile_values(user)
+    proposed = {}
+    for field in TEACHER_PROFILE_FIELDS:
+        if field in data:
+            proposed[field] = str(data.get(field) or "").strip()[:TEACHER_PROFILE_LIMITS[field]]
+        else:
+            proposed[field] = current[field]
+    if not proposed["name"]:
+        proposed["name"] = current["name"]
+    return proposed
+
+
+def request_teacher_profile_change(user, data):
+    """Stage teacher profile edits. Never mutates the approved public record."""
+    values = proposed_teacher_profile_values(user, data)
+    if not values["name"]:
+        return None, "missing_fields"
+    if not values["phone"] or len(values["phone"]) < 5:
+        return None, "bad_phone"
+
+    TeacherProfile.objects.get_or_create(
+        user=user, defaults={"name": values["name"], "active": False})
+    now = timezone.now()
+    TeacherProfileChange.objects.filter(user=user, status="open").update(
+        status="superseded", decided_at=now,
+        note="Superseded by a newer profile update request.")
+    change = TeacherProfileChange.objects.create(user=user, **values)
+    notify(user, "profile", "Your profile changes are waiting for admin approval.")
+    notify_admins("profile", "Teacher %s requested profile changes." % values["name"])
+    return change, None
+
+
+def apply_teacher_profile_change(change, approve=True, note=""):
+    """Admin decision: apply every staged field atomically or reject the request."""
+    user = change.user
+    prof, _ = TeacherProfile.objects.get_or_create(
+        user=user, defaults={"name": user.name, "active": False})
+    now = timezone.now()
+    if approve:
+        user.name = change.name
+        user.phone = change.phone
+        user.save(update_fields=["name", "phone"])
+        for field in TEACHER_PROFILE_FIELDS[2:]:
+            setattr(prof, field, getattr(change, field))
+        prof.save()
+        change.status = "approved"
+        change.note = str(note or "")[:300]
+        notify(user, "approval", "Your profile changes were approved and are now live.")
+    else:
+        change.status = "rejected"
+        change.note = str(note or "Profile change request rejected.")[:300]
+        notify(user, "profile", "Your profile changes were not approved. Contact the admin for details.")
+    change.decided_at = now
+    change.save(update_fields=[
+        "status", "note", "decided_at", "name", "phone", "spec", "exp",
+        "edu", "lang", "tag", "gender", "subjects",
+    ])
+    return change, prof
 
 
 def resolve_course(value):
@@ -664,6 +746,18 @@ class ChangePasswordView(APIView):
 class UpdateProfileView(APIView):
     def post(self, request):
         u = request.user
+        if u.role == "teacher":
+            # Teacher identity and contact details are public-facing, so they
+            # follow the same admin-approval path as the teaching profile.
+            change, err = request_teacher_profile_change(u, request.data)
+            if err:
+                return Response({"error": err}, status=400)
+            return Response({
+                "ok": True,
+                "pending": True,
+                "user": UserSerializer(u).data,
+                "profileChange": TeacherProfileChangeSerializer(change).data,
+            })
         name = (request.data.get("name") or "").strip()[:80]
         if not name:
             return Response({"error": "missing_fields"}, status=400)
@@ -671,8 +765,6 @@ class UpdateProfileView(APIView):
         if "phone" in request.data:
             u.phone = (request.data["phone"] or "")[:30]
         u.save()
-        # Teacher public records read the login name (display_name), so the
-        # rename is already reflected on Home / teacher lists.
         return Response({"ok": True, "user": UserSerializer(u).data})
 
 

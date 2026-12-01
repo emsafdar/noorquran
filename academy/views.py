@@ -42,6 +42,7 @@ from .models import (
     Step,
     TeacherInterest,
     TeacherProfile,
+    TeacherProfileChange,
     User,
 )
 from .permissions import IsAdmin, IsParentOrStudent, IsTeacherOrAdmin
@@ -72,11 +73,18 @@ from .serializers import (
     SettingsSerializer,
     SlotSerializer,
     StepSerializer,
+    TeacherProfileChangeSerializer,
     TeacherProfileSerializer,
     UserSerializer,
 )
 from . import package_policy as policy
-from .views_auth import notify, notify_admins
+from .views_auth import (
+    apply_teacher_profile_change,
+    current_teacher_profile_values,
+    notify,
+    notify_admins,
+    request_teacher_profile_change,
+)
 
 
 # ---------------------------------------------------------------- helpers
@@ -1010,6 +1018,39 @@ class TeacherProfileViewSet(viewsets.ModelViewSet):
         return Response({"id": "t-%d" % prof.id, "name": prof.display_name(),
                          "courses": [c.slug for c in valid]})
 
+    @action(detail=False, methods=["get"])
+    def profile_changes(self, request):
+        """Admin review queue for teacher-profile edits (pending changes only)."""
+        base = TeacherProfileChange.objects.filter(
+            status="open").select_related("user").order_by("-created_at")
+        total = base.count()
+        return Response({
+            "ok": True,
+            "total": total,
+            "changes": TeacherProfileChangeSerializer(base[:100], many=True).data,
+        })
+
+    @action(detail=True, methods=["post"])
+    def decide_change(self, request, pk=None):
+        """Approve or reject the open profile change for this teacher profile."""
+        profile_id = num(pk)
+        prof = TeacherProfile.objects.filter(pk=profile_id).first() if profile_id else None
+        if not prof or not prof.user:
+            return Response({"error": "not_found"}, status=404)
+        change = TeacherProfileChange.objects.filter(
+            user=prof.user, status="open").order_by("-created_at").first()
+        if not change:
+            return Response({"error": "not_found"}, status=404)
+        approve = request.data.get("approve", True)
+        approve = approve is True or str(approve).lower() in ("1", "true", "yes")
+        change, prof = apply_teacher_profile_change(
+            change, approve=approve, note=str(request.data.get("note") or ""))
+        return Response({
+            "ok": True,
+            "change": TeacherProfileChangeSerializer(change).data,
+            "teacher": TeacherProfileSerializer(prof).data,
+        })
+
     @action(detail=False, methods=["get", "put"])
     def mine(self, request):
         u = request.user
@@ -1017,26 +1058,43 @@ class TeacherProfileViewSet(viewsets.ModelViewSet):
             return Response({"error": "forbidden"}, status=403)
         prof = TeacherProfile.objects.filter(user=u).first()
         if not prof:
-            same = TeacherProfile.objects.filter(user__isnull=True, name=request.user.name).first()
+            same = TeacherProfile.objects.filter(user__isnull=True, name=u.name).first()
             if same:
-                same.user = request.user
-                same.save()
+                same.user = u
+                same.save(update_fields=["user"])
                 prof = same
+        pending = None
         if request.method == "PUT":
-            if not prof:
-                prof = TeacherProfile.objects.create(user=request.user, name=request.user.name)
-                notify_admins("teacher", "New teacher profile: %s — assign courses to publish on Home." % request.user.name)
-            d = request.data
-            for f in ("spec", "exp", "edu", "lang", "tag", "gender", "subjects"):
-                if f in d:
-                    setattr(prof, f, str(d[f])[:200])
-            prof.user.name = request.user.name
-            prof.user.save()
-            prof.active = True
-            prof.save()
-        if not prof:
-            return Response({"ok": True, "teacher": None})
-        return Response({"ok": True, "teacher": TeacherProfileSerializer(prof).data})
+            if u.role == "teacher":
+                change, err = request_teacher_profile_change(u, request.data)
+                if err:
+                    return Response({"error": err}, status=400)
+                prof = TeacherProfile.objects.filter(user=u).first()
+                pending = TeacherProfileChangeSerializer(change).data
+            else:
+                if not prof:
+                    prof = TeacherProfile.objects.create(user=u, name=u.name)
+                    notify_admins(
+                        "teacher",
+                        "New teacher profile: %s — assign courses to publish on Home." % u.name)
+                d = request.data
+                for f in ("spec", "exp", "edu", "lang", "tag", "gender", "subjects"):
+                    if f in d:
+                        setattr(prof, f, str(d[f])[:200])
+                prof.save()
+        if pending is None:
+            change = TeacherProfileChange.objects.filter(
+                user=u, status="open").order_by("-created_at").first()
+            pending = TeacherProfileChangeSerializer(change).data if change else None
+        approved = current_teacher_profile_values(u)
+        return Response({
+            "ok": True,
+            "teacher": TeacherProfileSerializer(prof).data if prof else None,
+            "fullName": approved["name"],
+            "phone": approved["phone"],
+            "pending": bool(pending),
+            "pendingProfile": pending,
+        })
 
 
 # ---------------------------------------------------------------- admissions & progress
