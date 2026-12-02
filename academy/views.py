@@ -3171,9 +3171,9 @@ class InvoiceViewSet(viewsets.ModelViewSet):
     lookup_url_kwarg = "pk"
 
     def get_permissions(self):
-        if self.action in ("bulk", "pay"):
+        if self.action in ("bulk", "pay", "destroy"):
             return [IsAdmin()]
-        if self.action in ("create", "update", "partial_update", "destroy", "save"):
+        if self.action in ("create", "update", "partial_update", "save"):
             return [IsTeacherOrAdmin()]
         return [IsAuthenticated()]
 
