@@ -3188,11 +3188,17 @@ class QuizViewSet(viewsets.ModelViewSet):
         adm = reg_owner(student_code) if student_code else None
         if not adm and me.role == "student":
             mine = Admission.objects.filter(user=me)
-            adm = mine.filter(course__iexact=quiz.course).order_by("-id").first()
-            if not adm:
+            if quiz.course:
+                adm = mine.filter(course__iexact=quiz.course).order_by("-id").first()
+            else:
                 adm = mine.order_by("-id").first()
-            if adm:
-                student_code = adm.code
+            if not adm:
+                return Response({"error": "student_not_enrolled_in_quiz_course"}, status=403)
+            student_code = adm.code
+        if adm and quiz.course and norm_text(adm.course) != norm_text(quiz.course):
+            return Response({"error": "student_not_enrolled_in_quiz_course"}, status=403)
+        if me.role in ("student", "parent") and not adm:
+            return Response({"error": "student_admission_required"}, status=400)
         target = adm.user if adm else me
         answers = request.data.get("answers", [])
         if not isinstance(answers, list):
