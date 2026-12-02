@@ -1849,6 +1849,23 @@ class TeacherLinkedStudentScopeTests(TestCase):
         }, format="json")
         self.assertEqual(allowed_edit.status_code, 200)
 
+    def test_linked_student_and_parent_can_submit_homework(self):
+        assignment = Assignment.objects.create(
+            student_code=self.linked.code, title="Read lesson")
+        student_client = APIClient()
+        student_client.force_authenticate(self.student)
+        student_response = student_client.post(
+            "/api/assignments/%d/submit/" % assignment.pk,
+            {"work": "Completed"}, format="json")
+        self.assertEqual(student_response.status_code, 200)
+
+        parent_client = APIClient()
+        parent_client.force_authenticate(self.parent)
+        parent_response = parent_client.post(
+            "/api/assignments/%d/submit/" % assignment.pk,
+            {"work": "Parent submitted"}, format="json")
+        self.assertEqual(parent_response.status_code, 200)
+
     def test_invoice_list_detail_and_creation_are_teacher_scoped(self):
         own = Invoice.objects.create(
             student=self.student, student_code=self.linked.code, title="Own fee", amount=10)
