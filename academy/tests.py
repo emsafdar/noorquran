@@ -2266,3 +2266,25 @@ class AdminAdmissionAccountFlowTests(TestCase):
         self.assertEqual(child.name, "Updated Child")
         self.assertEqual(admission.email, parent.email)
 
+class PublicContentVisibilityTests(TestCase):
+    def test_public_content_excludes_unpublished_drafts(self):
+        from .models import Faq, NewsItem, SiteSettings, Slot, Step
+
+        Faq.objects.create(q="Visible question", a="Visible answer", active=True)
+        Faq.objects.create(q="Draft question", a="Draft answer", active=False)
+        Slot.objects.create(label="Visible slot", active=True)
+        Slot.objects.create(label="Draft slot", active=False)
+        Step.objects.create(text="Visible step", active=True)
+        Step.objects.create(text="Draft step", active=False)
+        NewsItem.objects.create(title="Visible news", active=True)
+        NewsItem.objects.create(title="Draft news", active=False)
+        SiteSettings.load()
+
+        response = APIClient().get("/api/content/")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual([row["q"] for row in data["faqs"]], ["Visible question"])
+        self.assertEqual([row["label"] for row in data["slots"]], ["Visible slot"])
+        self.assertEqual([row["text"] for row in data["steps"]], ["Visible step"])
+        self.assertEqual([row["title"] for row in data["news"]], ["Visible news"])
+
