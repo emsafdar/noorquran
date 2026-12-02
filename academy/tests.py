@@ -1749,7 +1749,7 @@ class TeacherLinkedStudentScopeTests(TestCase):
             "course": "Tajweed", "body": "Madd rules",
         }, format="json")
         self.assertEqual(allowed.status_code, 201)
-        material_id = allowed.json()["id"]
+        material_id = allowed.json()["id"].split("-")[1]
 
         denied = self.client.post("/api/materials/", {
             "title": "Qaida lesson", "kind": "text",
