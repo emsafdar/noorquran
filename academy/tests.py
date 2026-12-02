@@ -2367,6 +2367,22 @@ class TeacherLinkedStudentScopeTests(TestCase):
         }, format="json")
         self.assertEqual(allowed.status_code, 201)
 
+    def test_teacher_cannot_overwrite_student_work_or_grading_via_generic_edit(self):
+        assignment = Assignment.objects.create(
+            student_code=self.linked.code, title="Read lesson",
+            work="Student's submitted work", status="submitted")
+        response = self.client.patch("/api/assignments/%d/" % assignment.id, {
+            "title": "Updated instructions", "work": "Tampered work",
+            "grade": "A", "feedback": "Changed feedback", "status": "graded",
+        }, format="json")
+        self.assertEqual(response.status_code, 200)
+        assignment.refresh_from_db()
+        self.assertEqual(assignment.title, "Updated instructions")
+        self.assertEqual(assignment.work, "Student's submitted work")
+        self.assertEqual(assignment.grade, "")
+        self.assertEqual(assignment.feedback, "")
+        self.assertEqual(assignment.status, "submitted")
+
     def test_teacher_material_create_and_edit_are_course_scoped(self):
         allowed = self.client.post("/api/materials/", {
             "title": "Tajweed lesson", "kind": "text",
