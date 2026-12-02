@@ -1187,6 +1187,8 @@ class AdmissionViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ("mine", "progress_value"):
             return [IsAuthenticated()]
+        if self.action == "update_progress":
+            return [IsTeacherOrAdmin()]
         if self.action in ("list", "retrieve"):
             return [IsTeacherOrAdmin()]
         return [IsAdmin()]
@@ -3164,7 +3166,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action == "bulk":
             return [IsAdmin()]
-        if self.action in ("create", "update", "partial_update", "destroy", "pay"):
+        if self.action in ("create", "update", "partial_update", "destroy", "pay", "save"):
             return [IsTeacherOrAdmin()]
         return [IsAuthenticated()]
 
