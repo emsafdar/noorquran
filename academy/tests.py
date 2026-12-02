@@ -575,6 +575,42 @@ class SignupPackageFlowTests(TestCase):
         self.assertTrue(Invoice.objects.filter(student_code=adm.code, status="unpaid").exists())
 
 
+    def test_family_signup_rejects_missing_child_name_without_creating_parent(self):
+        c = APIClient()
+        res = c.post("/api/auth/family-signup/", {
+            "kind": "family", "name": "Parent", "email": "invalid-family@example.com",
+            "password": "secret12", "kids": [{"name": "   "}],
+        }, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.json()["error"], "child_name_required")
+        self.assertFalse(User.objects.filter(email="invalid-family@example.com").exists())
+
+    def test_family_signup_rejects_more_than_six_children_without_truncating(self):
+        c = APIClient()
+        res = c.post("/api/auth/family-signup/", {
+            "kind": "family", "name": "Parent", "email": "large-family@example.com",
+            "password": "secret12", "kids": [{"name": "Child %d" % i} for i in range(7)],
+        }, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.json()["error"], "too_many_children")
+        self.assertFalse(User.objects.filter(email="large-family@example.com").exists())
+
+    def test_add_child_accepts_three_valid_one_off_custom_times(self):
+        parent = make_user("parent-times@example.com", "parent", "Parent")
+        c = APIClient()
+        c.force_authenticate(parent)
+        now = int(timezone.now().timestamp() * 1000)
+        slots = [{"startTs": now + hours * 3600000} for hours in (36, 60, 84)]
+        res = c.post("/api/auth/add-child/", {
+            "name": "Timed Child", "password": "kid1234", "course": self.course.name,
+            "customPackage": True, "customSlots": slots, "durationMin": 45,
+        }, format="json")
+        self.assertEqual(res.status_code, 200)
+        adm = Admission.objects.get(code=res.json()["student"]["id"])
+        self.assertEqual(adm.package_mode, "custom")
+        self.assertEqual(ClassRequest.objects.get(admission=adm).slots.count(), 3)
+
+
 class PaymentJoinGateTests(TestCase):
     def setUp(self):
         self.admin = make_user("admin@example.com","admin","Admin", is_staff=True)
