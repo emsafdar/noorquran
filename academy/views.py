@@ -3345,8 +3345,21 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             due_ts = ms_now() + 7 * 86400000
         ref = str(d.get("id") or "")
         inv = Invoice.objects.filter(ref=ref).first() if ref else None
-        if inv and me.role == "teacher" and not self.get_queryset().filter(pk=inv.pk).exists():
-            return Response({"error": "forbidden_invoice"}, status=403)
+        if inv and me.role == "teacher":
+            if not self.get_queryset().filter(pk=inv.pk).exists():
+                return Response({"error": "forbidden_invoice"}, status=403)
+            # A teacher may update only an unpaid invoice for the exact
+            # admission being submitted. Do not let a teacher reassign an
+            # invoice between two of their own students, or edit a cash
+            # request / paid invoice after the family has acted on it.
+            same_student = inv.student_code == code or (
+                not inv.student_code and
+                (inv.student_uid == adm.user_id or inv.student_id == adm.user_id)
+            )
+            if not same_student:
+                return Response({"error": "invoice_student_mismatch"}, status=403)
+            if inv.status != "unpaid":
+                return Response({"error": "invoice_not_editable"}, status=403)
         note = str(d.get("note") or "")[:300]
         title = str(d.get("title") or "")[:120] or "Monthly fee"
         admission_fee = bool(d.get("admission"))
