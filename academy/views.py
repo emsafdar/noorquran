@@ -310,7 +310,7 @@ def quiz_courses_for(user):
         except Exception:
             pass
         return {n for n in names if n}
-    scope = Q(user=user) | Q(parent=user)
+    scope = Q(user=user) | Q(parent=user) | Q(user__parent=user)
     if user.email:
         scope |= Q(email=user.email)
     qs = Admission.objects.filter(scope).exclude(course="")
