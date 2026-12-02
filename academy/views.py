@@ -1124,14 +1124,6 @@ class AdmissionViewSet(viewsets.ModelViewSet):
         code = self.request.query_params.get("code")
         if code:
             qs = qs.filter(code=code)
-        # Apply the optional response cap only after the authorization filter.
-        if self.action == "list":
-            limit = self.request.query_params.get("limit")
-            if limit:
-                try:
-                    qs = qs[:max(1, min(80, int(limit)))]
-                except (TypeError, ValueError):
-                    pass
         return qs
 
     def list(self, request, *args, **kwargs):
@@ -1139,9 +1131,14 @@ class AdmissionViewSet(viewsets.ModelViewSet):
             policy.apply_unpaid_enforcement()
         except Exception:
             pass
-        # Count the full authorized queryset before applying the display limit.
-        total = self.get_queryset().count()
         qs = self.get_queryset()
+        total = qs.count()
+        limit = request.query_params.get("limit")
+        if limit:
+            try:
+                qs = qs[:max(1, min(80, int(limit)))]
+            except (TypeError, ValueError):
+                pass
         return Response({"ok": True, "regs": AdmissionSerializer(qs, many=True).data, "total": total})
 
     @action(detail=False, methods=["get"])
@@ -1223,10 +1220,7 @@ class AdmissionViewSet(viewsets.ModelViewSet):
             return Response({"ok": True, "progress": None})
         u = request.user
         staff = u.role == "admin" or u.is_staff
-        teacher = u.role == "teacher" and (
-            adm.teacher == u.name or
-            Lesson.objects.filter(teacher=u, student_code=adm.code).exists()
-        )
+        teacher = u.role == "teacher" and adm.code in teacher_student_codes(u)
         if not (staff or teacher or owns_reg(u, adm.code)):
             return Response({"error": "forbidden"}, status=403)
         return Response({"ok": True, "progress": {
@@ -1241,6 +1235,9 @@ class AdmissionViewSet(viewsets.ModelViewSet):
         adm = reg_owner(code)
         if not adm:
             return Response({"error": "missing_student"}, status=400)
+        me = request.user
+        if me.role == "teacher" and code not in teacher_student_codes(me):
+            return Response({"error": "forbidden"}, status=403)
         for f in ("sabaq", "sabqi", "manzil"):
             if f in request.data:
                 setattr(adm, f, str(request.data[f])[:200])
