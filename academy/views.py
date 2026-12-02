@@ -179,7 +179,11 @@ def teacher_student_codes(user):
     except Exception:
         pass
     codes = set(Admission.objects.filter(teacher__in=names).values_list("code", flat=True))
-    taught_lessons = Lesson.objects.filter(teacher=user)
+    lesson_scope = Q(teacher=user)
+    for name in names:
+        if name:
+            lesson_scope |= Q(teacher_name__iexact=name)
+    taught_lessons = Lesson.objects.filter(lesson_scope)
     codes.update(
         taught_lessons.exclude(student_code="")
         .values_list("student_code", flat=True)
