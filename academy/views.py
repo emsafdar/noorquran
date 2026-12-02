@@ -1364,13 +1364,13 @@ class BookingViewSet(viewsets.ModelViewSet):
         d = request.data if isinstance(request.data, dict) else {}
         name = str(d.get("name") or "")[:80]
         phone = str(d.get("phone") or "")[:30]
-        if not name or not phone:
+        course = str(d.get("course") or "")[:60]
+        if not name or not phone or not course:
             return Response({"error": "missing_fields"}, status=400)
         if Booking.objects.count() >= 20000:
             return Response({"error": "full"}, status=400)
         b = Booking.objects.create(
-            name=name, phone=phone,
-            course=str(d.get("course") or "")[:60],
+            name=name, phone=phone, course=course,
             slot=str(d.get("slot") or "")[:60])
         notify_admins("trial", "New trial class request from %s%s %s."
                       % (name, (" (" + b.course + ")") if b.course else "", phone))
