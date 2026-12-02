@@ -46,5 +46,6 @@ urlpatterns = [
     # --- public site content (old getContent) ---
     path("content/", views.ContentView.as_view()),
     path("settings/", views.SettingsView.as_view()),
+    path("cron/lesson-lifecycle/", views.LessonLifecycleCronView.as_view()),
     path("", include(router.urls)),
 ]
