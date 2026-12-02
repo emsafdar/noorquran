@@ -155,6 +155,8 @@ def role_for_room(user):
         return "admin"
     if user.role == "teacher":
         return "teacher"
-    if user.role in ("parent", "student"):
+    if user.role == "parent":
+        return "observer"
+    if user.role == "student":
         return "student"
     return "observer"
