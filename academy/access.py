@@ -175,12 +175,18 @@ def parent_observer_student_uid(parent, lesson, student_code):
             getattr(admission.user, "parent_id", None) == parent.id):
         return None
     lesson_codes = {str(lesson.student_code or "")}
+    lesson_student_uids = {lesson.student_uid} if lesson.student_uid else set()
     if lesson.admission_id:
         lesson_codes.add(str(lesson.admission.code or ""))
     for entry in (lesson.roster or []):
         if isinstance(entry, dict):
             lesson_codes.add(str(entry.get("studentId") or ""))
+            raw_uid = str(entry.get("studentUid") or "").strip()
+            if raw_uid.startswith("u-") and raw_uid[2:].isdigit():
+                lesson_student_uids.add(int(raw_uid[2:]))
+            elif raw_uid.isdigit():
+                lesson_student_uids.add(int(raw_uid))
     lesson_codes.discard("")
-    if code not in lesson_codes and lesson.student_uid != admission.user_id:
+    if code not in lesson_codes and admission.user_id not in lesson_student_uids:
         return None
     return admission.user_id
