@@ -2633,9 +2633,11 @@ class LessonViewSet(viewsets.ModelViewSet):
             return Response({"error": "forbidden"}, status=403)
         lesson = self.get_object()
         me = request.user
+        if lesson.status != "requested" or not lesson_editable(lesson):
+            return Response({"error": "lesson_not_confirmable"}, status=400)
         if policy.lesson_access_blocked(lesson):
             return Response({"error": "account_terminated"}, status=403)
-        override = str(request.data.get("teacher") or "").strip()[:80]
+        override = str(request.data.get("teacher") or "").strip()[:80)
         teacher = None
         if me.role == "teacher":
             if lesson.teacher_id:
@@ -2675,6 +2677,19 @@ class LessonViewSet(viewsets.ModelViewSet):
             return Response({"error": "bad_teacher"}, status=400)
         if not teacher_matches_course(teacher, lesson.course):
             return Response({"error": "teacher_course_mismatch"}, status=400)
+        # Re-check availability at confirmation time; another booking may
+        # have been accepted since this lesson request was first created.
+        if lesson.starts_at:
+            start = lesson.starts_at
+            end = start + timedelta(minutes=lesson.duration_min or 30)
+            possible = Lesson.objects.filter(
+                teacher=teacher, starts_at__lt=end,
+                starts_at__gt=start - timedelta(minutes=180),
+                status__in=("scheduled", "live", "requested")
+            ).exclude(pk=lesson.pk)
+            if any(row.starts_at + timedelta(minutes=row.duration_min or 30) > start
+                   for row in possible):
+                return Response({"error": "teacher_busy"}, status=400)
         lesson.teacher = teacher
         lesson.teacher_name = teacher.name
         lesson.status = "scheduled"
@@ -2740,12 +2755,33 @@ class LessonViewSet(viewsets.ModelViewSet):
 
         label = "%s (%s)" % (lesson.course or "Class",
                              (adm.code if adm else lesson.student_code))
+        text = "%s cancelled your %s: %s. Ask admin to arrange a new class." % (
+            me.name, what, label)
+        notified_users = set()
         if adm:
-            text = "%s cancelled your %s: %s. Ask admin to arrange a new class." % (
-                me.name, what, label)
             notify(adm.user, "lesson", text)
+            notified_users.add(adm.user_id)
             if adm.parent_id and adm.parent_id != adm.user_id:
                 notify(adm.parent, "lesson", text)
+                notified_users.add(adm.parent_id)
+        # Group lessons have several enrolled families and no single
+        # lesson.admission/student_code. Notify every roster member too.
+        for member in (lesson.roster or []):
+            member_adm = reg_owner(member.get("studentId"))
+            member_user = member_adm.user if member_adm else None
+            if not member_user:
+                raw_uid = str(member.get("studentUid") or "")
+                try:
+                    uid = int(raw_uid[2:]) if raw_uid.startswith("u-") else int(raw_uid)
+                except (TypeError, ValueError):
+                    uid = None
+                member_user = User.objects.filter(pk=uid).first() if uid else None
+            if member_user and member_user.id not in notified_users:
+                notify(member_user, "lesson", text)
+                notified_users.add(member_user.id)
+            if member_adm and member_adm.parent_id and member_adm.parent_id not in notified_users:
+                notify(member_adm.parent, "lesson", text)
+                notified_users.add(member_adm.parent_id)
         if lesson.teacher:
             notify(lesson.teacher, "lesson",
                    "%s cancelled the %s you teach: %s." % (me.name, what, label))
@@ -2755,11 +2791,13 @@ class LessonViewSet(viewsets.ModelViewSet):
                          "series": bool(staff and cr)})
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def join_group(self, request, pk=None):
         me = request.user
         if me.role not in ("admin", "parent"):
             return Response({"error": "forbidden"}, status=403)
         lesson = self.get_object()
+        lesson = Lesson.objects.select_for_update().get(pk=lesson.pk)
         student_code = str(request.data.get("studentId") or "")[:40]
         if student_code and not owns_reg(me, student_code) and me.role != "admin":
             return Response({"error": "forbidden"}, status=403)
@@ -2771,7 +2809,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         is_group = lesson.lesson_type == "group" or lesson.seats > 2 or bool(lesson.title)
         if not is_group:
             return Response({"error": "not_group"}, status=400)
-        if lesson.status != "scheduled":
+        if lesson.status != "scheduled" or not lesson_editable(lesson):
             return Response({"error": "not_open"}, status=400)
         roster = lesson.roster or []
         if any(s.get("studentId") == student_code for s in roster):
@@ -2795,9 +2833,13 @@ class LessonViewSet(viewsets.ModelViewSet):
         return Response({"ok": True, "lesson": LessonSerializer(lesson).data})
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def leave_group(self, request, pk=None):
         me = request.user
         lesson = self.get_object()
+        lesson = Lesson.objects.select_for_update().get(pk=lesson.pk)
+        if lesson.status != "scheduled" or not lesson_editable(lesson):
+            return Response({"error": "not_open"}, status=400)
         student_code = str(request.data.get("studentId") or "")[:40]
         roster = lesson.roster or []
         idx = next((i for i, s in enumerate(roster) if s.get("studentId") == student_code), -1)
@@ -2815,6 +2857,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         return Response({"ok": True, "lesson": LessonSerializer(lesson).data})
 
     @action(detail=False, methods=["post"])
+    @transaction.atomic
     def mark_attendance(self, request):
         d = request.data
         room = str(d.get("room") or "")[:64]
@@ -2826,7 +2869,7 @@ class LessonViewSet(viewsets.ModelViewSet):
             return r[6:] if r.startswith("class:") else r
 
         matched = None
-        for lesson in Lesson.objects.filter(
+        for lesson in Lesson.objects.select_for_update().filter(
                 status__in=("scheduled", "requested", "live")).order_by("-starts_at")[:200]:
             rid = lesson.room if lesson.room.startswith("c") and "class:" not in lesson.room else lesson.room
             if norm(rid) != norm(room) and lesson.room != room:
