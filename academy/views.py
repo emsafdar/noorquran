@@ -2682,7 +2682,10 @@ class LessonViewSet(viewsets.ModelViewSet):
                 matched.t_in = now_ms
             else:
                 matched.s_in = now_ms
-                who = matched.student_code if matched.student_code in my_codes else ""
+                linked_code = (matched.admission.code if matched.admission_id else "")
+                who = (matched.student_code or linked_code)
+                if who not in my_codes:
+                    who = ""
                 if not who:
                     who = next((s.get("studentId") for s in (matched.roster or [])
                                 if s.get("studentId") in my_codes), "")
