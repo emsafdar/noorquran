@@ -17,7 +17,7 @@ from rest_framework.test import APIClient
 
 from .models import (
     AccountRequest, Admission, Assignment, Attempt, Booking, Cert, ClassRequest, ClassSlot, Course, Invoice,
-    Lesson, Material, Notification, Package, PackageSlot, Quiz, Review, TeacherInterest, TeacherProfile,
+    Lesson, Material, Notification, Package, PackageSlot, Payroll, Quiz, Review, TeacherInterest, TeacherProfile,
     TeacherProfileChange, User,
 )
 from .access import user_can_join_lesson
@@ -1914,6 +1914,56 @@ class PackageLockAndFeeTests(TestCase):
         self.assertEqual(blocked.status_code, 403)
         self.assertEqual(blocked.json()["error"], "schedule_locked")
 
+
+class PayrollWorkflowTests(TestCase):
+    def setUp(self):
+        self.admin = make_user("payroll-admin@example.com", "admin", "Payroll Admin")
+        self.teacher = make_user("payroll-teacher@example.com", "teacher", "Payroll Teacher")
+        self.student = make_user("payroll-student@example.com", "student", "Payroll Student")
+        self.client = APIClient()
+        self.client.force_authenticate(self.admin)
+
+    def test_payroll_creation_forces_pending_and_requires_a_teacher(self):
+        response = self.client.post("/api/payrolls/", {
+            "teacherUid": "u-%d" % self.teacher.id,
+            "period": "December", "amount": 500, "status": "paid",
+        }, format="json")
+        self.assertEqual(response.status_code, 201)
+        payroll = Payroll.objects.get()
+        self.assertEqual(payroll.status, "pending")
+        self.assertIsNone(payroll.paid_at)
+
+        invalid = self.client.post("/api/payrolls/", {
+            "teacherUid": "u-%d" % self.student.id,
+            "period": "December", "amount": 500,
+        }, format="json")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(Payroll.objects.count(), 1)
+
+    def test_admin_can_pay_payroll_detail_and_repeat_is_idempotent(self):
+        payroll = Payroll.objects.create(
+            teacher=self.teacher, amount=500, period="December")
+        first = self.client.post("/api/payrolls/%d/pay/" % payroll.id, {}, format="json")
+        self.assertEqual(first.status_code, 200)
+        payroll.refresh_from_db()
+        self.assertEqual(payroll.status, "paid")
+        self.assertIsNotNone(payroll.paid_at)
+
+        second = self.client.post("/api/payrolls/%d/pay/" % payroll.id, {}, format="json")
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(Notification.objects.filter(
+            user=self.teacher, kind="salary").count(), 1)
+
+    def test_teacher_can_only_read_their_own_payroll_records(self):
+        other_teacher = make_user("payroll-other@example.com", "teacher", "Other Teacher")
+        own = Payroll.objects.create(teacher=self.teacher, amount=100)
+        Payroll.objects.create(teacher=other_teacher, amount=200)
+        client = APIClient()
+        client.force_authenticate(self.teacher)
+        listing = client.get("/api/payrolls/")
+        self.assertEqual(listing.status_code, 200)
+        self.assertEqual([x["id"] for x in listing.json()["payrolls"]], ["PR-%d" % own.id])
+        self.assertEqual(client.get("/api/payrolls/%d/" % own.id).status_code, 200)
 
 class QuizPortalTests(TestCase):
     def setUp(self):
