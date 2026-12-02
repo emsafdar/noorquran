@@ -1314,8 +1314,10 @@ class AdmissionViewSet(viewsets.ModelViewSet):
             else:
                 return Response({"error": "bad_account_role"}, status=400)
         elif email:
-            if len(password) < 6:
+            if not password:
                 return Response({"error": "password_required"}, status=400)
+            if len(password) < 6:
+                return Response({"error": "weak_password"}, status=400)
             if parent_name:
                 parent = User.objects.create_user(
                     email=email, password=password, name=parent_name,
