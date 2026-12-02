@@ -2041,6 +2041,16 @@ class TeacherLinkedStudentScopeTests(TestCase):
         self.assertEqual(invoice.amount, 25)
         self.assertEqual(invoice.title, "Original fee")
 
+    def test_stale_invoice_reference_does_not_create_a_duplicate_fee(self):
+        before = Invoice.objects.count()
+        response = self.client.post("/api/invoices/save/", {
+            "id": "INV-DOES-NOT-EXIST", "studentId": self.linked.code,
+            "amount": 30, "title": "Duplicate prevention",
+        }, format="json")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json()["error"], "invoice_not_found")
+        self.assertEqual(Invoice.objects.count(), before)
+
     def test_teacher_cannot_edit_paid_or_pending_cash_invoice(self):
         for payment_status in ("paid", "pending_cash"):
             with self.subTest(status=payment_status):
