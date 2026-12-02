@@ -1374,13 +1374,16 @@ class BookingViewSet(viewsets.ModelViewSet):
             dur = 30
         override = str(request.data.get("teacher") or "").strip()[:80]
         teacher, teacher_name = None, ""
+        course_name = b.course or adm.course or "Noorani Qaida"
         if override:
             teacher = resolve_teacher(override)
             if not teacher:
                 return Response({"error": "bad_teacher"}, status=400)
+            if not teacher_matches_course(teacher, course_name):
+                return Response({"error": "teacher_course_mismatch"}, status=400)
             teacher_name = teacher.name
         else:
-            prof = reserve_teacher(b.course or adm.course or "Noorani Qaida", start_ms, dur)
+            prof = reserve_teacher(course_name, start_ms, dur)
             if prof:
                 teacher, teacher_name = prof.user, prof.user.name
         lesson = Lesson.objects.create(
