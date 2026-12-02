@@ -88,12 +88,17 @@ def user_can_join_lesson(user, lesson):
     if policy.lesson_access_blocked(lesson):
         return False
     if user.role == "teacher":
-        name = user.name
+        names = {str(user.name or "").strip().casefold()}
         try:
-            name = user.profile.display_name() or name
+            profile = user.profile
+            if profile.name:
+                names.add(str(profile.name).strip().casefold())
+            if profile.display_name():
+                names.add(str(profile.display_name()).strip().casefold())
         except Exception:
             pass
-        return lesson.teacher_id == user.id or lesson.teacher_name == name
+        return (lesson.teacher_id == user.id or
+                str(lesson.teacher_name or "").strip().casefold() in names)
     codes = set(Admission.objects.filter(
         Q(user=user) | Q(parent=user) | Q(email=user.email)
     ).values_list("code", flat=True))
