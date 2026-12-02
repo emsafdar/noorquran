@@ -2014,6 +2014,8 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 teacher = resolve_teacher(raw_teacher)
             if not teacher:
                 return Response({"error": "bad_teacher"}, status=400)
+            if not teacher_matches_course(teacher, cr.course):
+                return Response({"error": "teacher_course_mismatch"}, status=400)
 
         slot = cr.selected_slot
         if not slot:
@@ -2351,12 +2353,13 @@ class LessonViewSet(viewsets.ModelViewSet):
         if not teacher and adm:
             teacher = resolve_teacher(adm.teacher)
             teacher_name = teacher.name if teacher else ""
+        course_name = str(d.get("course") or "")[:60] or (adm.course if adm else "")
         if not teacher:
-            prof = reserve_teacher(
-                str(d.get("course") or "")[:60] or (adm.course if adm else ""),
-                start_ms, dur)
+            prof = reserve_teacher(course_name, start_ms, dur)
             if prof:
                 teacher, teacher_name, auto = prof.user, prof.user.name, True
+        if teacher and not teacher_matches_course(teacher, course_name):
+            return Response({"error": "teacher_course_mismatch"}, status=400)
         try:
             seats = max(2, min(30, int(d.get("seats") or 2)))
         except (TypeError, ValueError):
@@ -2487,6 +2490,8 @@ class LessonViewSet(viewsets.ModelViewSet):
             teacher = resolve_teacher(override)
             if not teacher:
                 return Response({"error": "bad_teacher"}, status=400)
+            if not teacher_matches_course(teacher, lesson.course):
+                return Response({"error": "teacher_course_mismatch"}, status=400)
         elif lesson.teacher_id:
             teacher = lesson.teacher
         elif lesson.teacher_name:
