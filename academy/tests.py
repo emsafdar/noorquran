@@ -173,13 +173,19 @@ class TeacherCourseAssignmentTests(TestCase):
         self.client.force_authenticate(self.admin)
 
     def test_unpublished_teacher_profiles_are_hidden_from_public_list(self):
+        no_course = TeacherProfile.objects.create(
+            name="Active Without Course", active=True)
         public = APIClient().get("/api/teachers/")
         admin = self.client.get("/api/teachers/")
         self.assertEqual(public.status_code, 200)
         self.assertEqual(admin.status_code, 200)
         self.assertFalse(any(row["id"] == "t-%d" % self.profile.pk
                              for row in public.json()))
+        self.assertFalse(any(row["id"] == "t-%d" % no_course.pk
+                             for row in public.json()))
         self.assertTrue(any(row["id"] == "t-%d" % self.profile.pk
+                            for row in admin.json()))
+        self.assertTrue(any(row["id"] == "t-%d" % no_course.pk
                             for row in admin.json()))
 
     def test_inactive_courses_and_packages_are_hidden_from_public_catalog(self):
