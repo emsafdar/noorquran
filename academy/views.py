@@ -3316,14 +3316,18 @@ class MessageViewSet(viewsets.ModelViewSet):
             return Response({"error": "missing_fields"}, status=400)
         if not isinstance(oid, int):
             return Response({"error": "bad_id"}, status=400)
-        msgs = list(Message.objects.filter(
-            Q(sender=me, recipient_id=oid) | Q(sender_id=oid, recipient=me)
-        ).order_by("created_at"))
-        Message.objects.filter(sender_id=oid, recipient=me, read=False).update(read=True)
-        other = User.objects.filter(pk=oid).first()
+        other = User.objects.filter(pk=oid, is_active=True).first()
+        if not other:
+            return Response({"error": "not_found"}, status=404)
+        conversation = Message.objects.filter(
+            Q(sender=me, recipient=other) | Q(sender=other, recipient=me))
+        if oid not in message_recipient_ids(me) and not conversation.exists():
+            return Response({"error": "forbidden_recipient"}, status=403)
+        msgs = list(conversation.order_by("created_at"))
+        Message.objects.filter(sender=other, recipient=me, read=False).update(read=True)
         return Response({"ok": True, "messages": MessageSerializer(msgs, many=True).data,
                          "other": {"id": uid_of(other), "name": other.name,
-                                   "role": other.role} if other else None})
+                                   "role": other.role}})
 
     @action(detail=False, methods=["post"])
     def mark_read(self, request):
