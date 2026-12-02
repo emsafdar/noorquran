@@ -3280,7 +3280,10 @@ class AssignmentViewSet(viewsets.ModelViewSet):
         if me.role == "teacher":
             if code not in teacher_student_codes(me):
                 raise serializers.ValidationError("forbidden_student")
-            serializer.validated_data.pop("by", None)
+            # Teachers update assignment instructions here; student work and
+            # grading state must change only through the dedicated submit/grade actions.
+            for field in ("by", "work", "grade", "feedback", "status"):
+                serializer.validated_data.pop(field, None)
         serializer.save()
 
     def list(self, request, *args, **kwargs):
