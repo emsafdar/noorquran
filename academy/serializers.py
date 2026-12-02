@@ -749,6 +749,12 @@ class LessonSerializer(serializers.ModelSerializer):
                 ).values_list("code", flat=True))
             attended = {code: value for code, value in attended.items()
                         if code in visible_codes}
+        parent_group = bool(
+            user and getattr(user, "is_authenticated", False) and user.role == "parent"
+            and (obj.lesson_type == "group" or len(norm_roster(obj.roster)) > 1)
+        )
+        progress_report = "" if parent_group else (obj.progress_report or "")
+        teacher_remarks = "" if parent_group else (obj.teacher_remarks or "")
         return {
             "id": "L-%d" % obj.id,
             "type": obj.lesson_type,
@@ -768,9 +774,9 @@ class LessonSerializer(serializers.ModelSerializer):
             "sIn": obj.s_in or 0,
             "attended": attended,
             "note": obj.note or "",
-            "progressReport": obj.progress_report or "",
+            "progressReport": progress_report,
             "homeworkDetail": obj.homework_detail or "",
-            "teacherRemarks": obj.teacher_remarks or "",
+            "teacherRemarks": teacher_remarks,
             "studentName": (obj.admission.user.name if obj.admission_id and obj.admission.user_id else (User.objects.filter(pk=obj.student_uid).values_list("name", flat=True).first() or "")),
             "auto": bool(obj.auto),
             "trialBooking": obj.trial_booking or "",
