@@ -3199,7 +3199,7 @@ class QuizViewSet(viewsets.ModelViewSet):
                 Q(user__parent=u) | Q(student_code__in=child_codes)
             ).values_list("quiz_id", flat=True)
             qs = qs.filter(id__in=marked_quiz_ids)
-        courses = quiz_courses_for(u)
+        courses = None if u.role == "parent" and self.action == "submit" else quiz_courses_for(u)
         if courses is None:
             return qs
         scope = Q(course="")
