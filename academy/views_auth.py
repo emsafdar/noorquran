@@ -9,6 +9,7 @@ from asgiref import sync
 from channels.layers import get_channel_layer
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
+from django.db import transaction
 from django.db.models import Avg, Q
 from datetime import datetime, timedelta, timezone as dt_timezone
 from django.utils import timezone
@@ -266,6 +267,23 @@ def normalize_custom_slots(raw, default_duration=30):
         out.append({"id": "CS-%d" % (i + 1), "label": label, "weekday": weekday,
                     "startTime": start_time, "durationMin": dur})
     return out
+
+
+def valid_custom_slot_selection(raw, default_duration=30):
+    """Accept recurring weekday/time choices or valid one-off timestamps."""
+    if len(normalize_custom_slots(raw, default_duration)) >= 3:
+        return True
+    now_ms = ms_now()
+    valid = set()
+    for item in (raw if isinstance(raw, list) else [])[:7]:
+        value = item.get("startTs") if isinstance(item, dict) else item
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            continue
+        if now_ms + 1800000 <= value <= now_ms + 400 * 86400000:
+            valid.add(value)
+    return len(valid) >= 3
 
 
 def ms_now():
@@ -533,27 +551,40 @@ class FamilySignupView(APIView):
             pemail = (request.data.get("email") or "").strip().lower()
             if not pname or not pemail:
                 return Response({"error": "missing_fields"}, status=400)
-            if User.objects.filter(email=pemail).exists():
+            if User.objects.filter(email__iexact=pemail).exists():
                 return Response({"error": "email_taken"}, status=400)
-            kids = request.data.get("kids", [])[:6]
-            if not kids:
+            raw_kids = request.data.get("kids", [])
+            if not isinstance(raw_kids, list) or not raw_kids:
                 return Response({"error": "missing_child"}, status=400)
+            if len(raw_kids) > 6:
+                return Response({"error": "too_many_children"}, status=400)
+            kids = raw_kids
+            if any(not isinstance(kid, dict) or not str(kid.get("name") or "").strip()
+                   for kid in kids):
+                return Response({"error": "child_name_required"}, status=400)
             for kid in kids:
                 course = (kid.get("course") or "")[:60] or "Noorani Qaida"
                 args = self._pkg_args(kid)
-                if args["custom"] and len(normalize_custom_slots(args["custom_slots"], args["duration_min"] or 30)) < 3:
+                if args["custom"] and not valid_custom_slot_selection(args["custom_slots"], args["duration_min"] or 30):
                     return Response({"error": "custom_slots_required"}, status=400)
                 if args["package_id"] and not args["custom"] and not resolve_package(args["package_id"], course):
                     return Response({"error": "bad_package"}, status=400)
-            parent = User.objects.create_user(
-                email=pemail, password=password, name=pname,
-                phone=(request.data.get("phone") or "")[:30], role="parent")
-            made = []
-            for kid in kids:
-                made.append(self._make_child(parent, kid, password))
-            token, _ = Token.objects.get_or_create(user=parent)
-            return Response({"ok": True, "token": token.key, "user": UserSerializer(parent).data,
-                             "students": made})
+            # Keep the parent and all child records as one signup operation.
+            # A failed child setup must never leave a half-created family.
+            with transaction.atomic():
+                parent = User.objects.create_user(
+                    email=pemail, password=password, name=pname,
+                    phone=(request.data.get("phone") or "")[:30], role="parent")
+                made = []
+                for kid in kids:
+                    child = self._make_child(parent, kid, password)
+                    if child.get("error"):
+                        raise ValueError(child["error"])
+                    made.append(child)
+                token, _ = Token.objects.get_or_create(user=parent)
+                payload = {"ok": True, "token": token.key, "user": UserSerializer(parent).data,
+                           "students": made}
+            return Response(payload)
         name = (request.data.get("name") or "").strip()
         email = (request.data.get("email") or "").strip().lower()
         if not name or not email:
@@ -562,17 +593,9 @@ class FamilySignupView(APIView):
             return Response({"error": "email_taken"}, status=400)
         course = (request.data.get("course") or "")[:60] or "Noorani Qaida"
         args = self._pkg_args(request.data)
-        if args["custom"]:
-            norm = normalize_custom_slots(args["custom_slots"], args["duration_min"] or 30)
-            ts_n = 0
-            now_ms=int(timezone.now().timestamp()*1000)
-            for item in (args["custom_slots"] or []):
-                v = item.get("startTs") if isinstance(item, dict) else item
-                try: v=int(v)
-                except Exception: continue
-                if v >= now_ms + 1800000: ts_n += 1
-            if len(norm) < 3 and ts_n < 3:
-                return Response({"error": "custom_slots_required"}, status=400)
+        if args["custom"] and not valid_custom_slot_selection(
+                args["custom_slots"], args["duration_min"] or 30):
+            return Response({"error": "custom_slots_required"}, status=400)
         if args["package_id"] and not args["custom"] and not resolve_package(args["package_id"], course):
             return Response({"error": "bad_package"}, status=400)
         user = User.objects.create_user(
@@ -651,7 +674,7 @@ class AddChildView(APIView):
         package_id = request.data.get("package") or request.data.get("packageId")
         custom_slots = request.data.get("customSlots") or request.data.get("slots") or []
         duration_min = request.data.get("durationMin") or request.data.get("durMin")
-        if custom and len(normalize_custom_slots(custom_slots, duration_min or 30)) < 3:
+        if custom and not valid_custom_slot_selection(custom_slots, duration_min or 30):
             return Response({"error": "custom_slots_required"}, status=400)
         if package_id and not custom and not resolve_package(package_id, course):
             return Response({"error": "bad_package"}, status=400)
