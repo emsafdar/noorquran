@@ -1488,6 +1488,8 @@ class AdmissionViewSet(viewsets.ModelViewSet):
                 setattr(adm, f, str(request.data[f])[:200])
                 update_fields.append(f)
         if "attendance" in request.data:
+            if me.role == "teacher":
+                return Response({"error": "attendance_is_automatic"}, status=403)
             try:
                 adm.attendance = max(0, min(1000, int(request.data["attendance"])))
             except (TypeError, ValueError):
