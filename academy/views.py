@@ -3187,7 +3187,7 @@ class QuizViewSet(viewsets.ModelViewSet):
         u = self.request.user
         staff = u.role == "admin" or u.is_staff
         teacher = u.role == "teacher"
-        if not (staff or teacher):
+        if not (staff or teacher or u.role == "parent"):
             qs = qs.filter(active=True)
         # Parent accounts are result viewers only: expose only quizzes for
         # which one of their linked children already has a marked attempt.
