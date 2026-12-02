@@ -172,6 +172,16 @@ class TeacherCourseAssignmentTests(TestCase):
         self.client = APIClient()
         self.client.force_authenticate(self.admin)
 
+    def test_unpublished_teacher_profiles_are_hidden_from_public_list(self):
+        public = APIClient().get("/api/teachers/")
+        admin = self.client.get("/api/teachers/")
+        self.assertEqual(public.status_code, 200)
+        self.assertEqual(admin.status_code, 200)
+        self.assertFalse(any(row["id"] == "t-%d" % self.profile.pk
+                             for row in public.json()))
+        self.assertTrue(any(row["id"] == "t-%d" % self.profile.pk
+                            for row in admin.json()))
+
     def test_teacher_endpoint_accepts_teacher_id_and_publishes_courses(self):
         res = self.client.post("/api/teachers/%d/set_courses/" % self.profile.pk,
                                {"courses": [self.course.slug]}, format="json")
