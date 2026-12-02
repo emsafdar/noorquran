@@ -1736,6 +1736,12 @@ class TrialBookingFlowTests(TestCase):
         self.assertTrue(Notification.objects.filter(
             user=self.parent, kind="lesson").exists())
         self.assertTrue(user_can_join_lesson(self.parent, lesson))
+        duplicate = self.admin_client.post("/api/bookings/%s/decide/" % ref, {
+            "approve": True, "studentId": self.admission.code,
+            "startTs": start, "teacher": self.teacher.name,
+        }, format="json")
+        self.assertEqual(duplicate.status_code, 400)
+        self.assertEqual(Lesson.objects.filter(trial_booking=ref).count(), 1)
 
         visible = self.parent_client.get("/api/lessons/")
         self.assertEqual(visible.status_code, 200)
