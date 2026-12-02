@@ -1348,6 +1348,11 @@ class BookingViewSet(viewsets.ModelViewSet):
             b.decided_at = timezone.now()
             b.save()
             return Response({"ok": True, "booking": BookingSerializer(b).data})
+        student_code = str(request.data.get("studentId") or "")[:40]
+        adm = reg_owner(student_code)
+        if not adm:
+            return Response({"error": "student_required" if not student_code else "bad_student"},
+                            status=400)
         try:
             start_ms = int(request.data.get("startTs") or 0)
         except (TypeError, ValueError):
@@ -1371,8 +1376,11 @@ class BookingViewSet(viewsets.ModelViewSet):
             if prof:
                 teacher, teacher_name = prof.user, prof.user.name
         lesson = Lesson.objects.create(
-            lesson_type="individual", course=b.course or "Noorani Qaida",
+            lesson_type="individual", course=b.course or adm.course or "Noorani Qaida",
             teacher=teacher, teacher_name=teacher_name,
+            student_code=adm.code, student_uid=adm.user_id, admission=adm,
+            roster=[{"studentId": adm.code, "studentUid": uid_of(adm.user),
+                     "name": adm.user.name}],
             room="class-L%s" % Booking.objects.count(),
             starts_at=from_ms(start_ms), duration_min=dur,
             status="scheduled" if teacher_name else "requested",
@@ -1386,10 +1394,17 @@ class BookingViewSet(viewsets.ModelViewSet):
         b.lesson_teacher = teacher_name
         b.save()
         if teacher:
+            link_admission_teacher(adm, teacher)
             notify(teacher, "lesson", "Trial class arranged: %s for %s at %s."
                    % (lesson.course, b.name, lesson.starts_at))
+            family_text = "Trial class arranged: %s with %s at %s." % (
+                lesson.course, teacher.name, lesson.starts_at)
         else:
             notify_admins("lesson", "Trial approved for %s but no teacher was free — assign one from Classes." % b.name)
+            family_text = "Your trial class is scheduled for %s. Staff will assign a teacher." % lesson.starts_at
+        notify(adm.user, "lesson", family_text)
+        if adm.parent_id and adm.parent_id != adm.user_id:
+            notify(adm.parent, "lesson", family_text)
         return Response({"ok": True, "booking": BookingSerializer(b).data})
 
 
