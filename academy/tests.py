@@ -867,6 +867,18 @@ class ClassRequestFlowTests(TestCase):
         self.assertTrue(duplicate.json()["existing"])
         self.assertEqual(ClassRequest.objects.filter(admission=self.adm).count(), 1)
 
+    def test_expired_pending_request_does_not_block_a_new_request(self):
+        stale = ClassRequest.objects.create(
+            student=self.student, admission=self.adm, course=self.course.name,
+            duration_min=30, status="awaiting_student_approval",
+            expires_at=timezone.now() - timedelta(hours=1),
+        )
+        res = self.make_request()
+        self.assertEqual(res.status_code, 201)
+        stale.refresh_from_db()
+        self.assertEqual(stale.status, "expired")
+        self.assertEqual(ClassRequest.objects.filter(admission=self.adm).count(), 2)
+
     def test_two_or_three_slots_are_required(self):
         res = self.parent_client.post("/api/class_requests/", {
             "studentId": self.adm.code, "package": self.pkg.slug,
