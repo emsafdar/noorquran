@@ -10,6 +10,7 @@ from django.utils import timezone
 
 from . import package_policy as policy
 from .models import Admission, Lesson, User
+from .lifecycle import advance_lesson_lifecycle
 
 
 def norm_room(value):
@@ -24,13 +25,12 @@ def lesson_for_room(room):
         return None
     wanted = norm_room(room)
     now = timezone.now()
-    for lesson in Lesson.objects.filter(
-        status__in=("scheduled", "live")
-    ).order_by("-starts_at")[:300]:
+    advance_lesson_lifecycle(now)
+    for lesson in Lesson.objects.filter(status="live").order_by("-starts_at")[:300]:
         if not lesson.starts_at:
             continue
-        if not (now >= lesson.starts_at - timedelta(minutes=30) and
-                now <= lesson.starts_at + timedelta(minutes=lesson.duration_min + 30)):
+        if not (lesson.starts_at <= now <
+                lesson.starts_at + timedelta(minutes=max(1, lesson.duration_min or 30))):
             continue
         candidates = {norm_room(lesson.room), lesson.student_code, "class-%d" % lesson.id}
         if lesson.room and lesson.room.isdigit():
