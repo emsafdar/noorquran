@@ -2922,7 +2922,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         for code in codes:
             adm = reg_owner(code)
             if not adm: continue
-            Assignment.objects.create(student_code=code, title=("Class homework: " + (lesson.course or "Quran lesson"))[:200], desc=homework_detail, status="assigned", by=me.name or "Teacher", feedback=(teacher_remarks if len(codes) == 1 else ""))
+            Assignment.objects.create(student_code=code, title=("Class homework: " + (lesson.course or "Quran lesson"))[:200], desc=homework_detail, status="assigned", by=me.name or "Teacher", feedback=(teacher_remarks if lesson.lesson_type != "group" and len(codes) == 1 else ""))
             message = "New homework: %s" % (lesson.course or "Quran lesson")
             if adm.user_id: notify(adm.user, "homework", message)
             parent = adm.parent or (adm.user.parent if adm.user_id else None)
