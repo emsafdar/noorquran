@@ -1393,6 +1393,9 @@ class BookingViewSet(viewsets.ModelViewSet):
                             status=400)
         if b.course and adm.course and norm_text(b.course) != norm_text(adm.course):
             return Response({"error": "student_course_mismatch"}, status=400)
+        blocked = policy.guard_timetable_change(adm, None, request.user)
+        if blocked:
+            return Response({"error": blocked}, status=403)
         try:
             start_ms = int(request.data.get("startTs") or 0)
         except (TypeError, ValueError):
