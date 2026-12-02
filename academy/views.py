@@ -2283,6 +2283,8 @@ class LessonViewSet(viewsets.ModelViewSet):
                 ).values_list("code", flat=True))
                 mine = (me.role == "teacher" and (lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)})) \
                     or lesson.student_uid == me.id \
+                    or (me.role == "parent" and lesson.student_uid and
+                        User.objects.filter(pk=lesson.student_uid, parent=me).exists()) \
                     or (lesson.admission_id and (
                         lesson.admission.user_id == me.id or lesson.admission.parent_id == me.id
                         or lesson.admission.code in adm_codes)) \
@@ -2324,6 +2326,8 @@ class LessonViewSet(viewsets.ModelViewSet):
             if u.role == "teacher" and (lesson.teacher_id == u.id or norm_text(lesson.teacher_name) in teacher_names):
                 out.append(lesson)
             elif lesson.student_uid == u.id or (
+                    u.role == "parent" and lesson.student_uid and
+                    User.objects.filter(pk=lesson.student_uid, parent=u).exists()) or (
                     lesson.admission_id and (
                         lesson.admission.user_id == u.id or lesson.admission.parent_id == u.id)):
                 out.append(lesson)
@@ -2738,7 +2742,11 @@ class LessonViewSet(viewsets.ModelViewSet):
             lesson_codes.add(matched.admission.code)
         lesson_codes.update(s.get("studentId") for s in (matched.roster or []) if s.get("studentId"))
         lesson_codes.discard(None)
-        in_lesson = bool(my_codes & lesson_codes)
+        direct_student = matched.student_uid == me.id
+        if (me.role == "parent" and matched.student_uid and not direct_student):
+            direct_student = User.objects.filter(
+                pk=matched.student_uid, parent=me).exists()
+        in_lesson = bool(my_codes & lesson_codes) or direct_student
         is_lesson_teacher = teacher and (
             matched.teacher_id == me.id or
             norm_text(matched.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)})
@@ -2764,6 +2772,8 @@ class LessonViewSet(viewsets.ModelViewSet):
             if me.role == "student":
                 my_student_ids.add(me.id)
             unpaid_scope = Q(student_code__in=my_lesson_codes)
+            if direct_student and matched.student_uid:
+                my_student_ids.add(matched.student_uid)
             if my_student_ids:
                 unpaid_scope |= Q(student_id__in=my_student_ids) | Q(student_uid__in=my_student_ids)
             # Legacy family-level invoices may be attached directly to the parent account.
@@ -2819,6 +2829,8 @@ class LessonViewSet(viewsets.ModelViewSet):
                     (me.role == "teacher" and
                      (lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)})) or
                     lesson.student_uid == me.id or
+                    (me.role == "parent" and lesson.student_uid and
+                     User.objects.filter(pk=lesson.student_uid, parent=me).exists()) or
                     (lesson.admission_id and (
                         lesson.admission.user_id == me.id or lesson.admission.parent_id == me.id
                         or lesson.admission.code in adm_codes)) or
