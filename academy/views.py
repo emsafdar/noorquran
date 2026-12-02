@@ -3345,6 +3345,8 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             due_ts = ms_now() + 7 * 86400000
         ref = str(d.get("id") or "")
         inv = Invoice.objects.filter(ref=ref).first() if ref else None
+        if ref and not inv:
+            return Response({"error": "invoice_not_found"}, status=404)
         if inv and me.role == "teacher":
             if not self.get_queryset().filter(pk=inv.pk).exists():
                 return Response({"error": "forbidden_invoice"}, status=403)
