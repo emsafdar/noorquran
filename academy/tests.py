@@ -182,6 +182,23 @@ class TeacherCourseAssignmentTests(TestCase):
         self.assertTrue(any(row["id"] == "t-%d" % self.profile.pk
                             for row in admin.json()))
 
+    def test_inactive_courses_and_packages_are_hidden_from_public_catalog(self):
+        hidden_package = Package.objects.create(
+            name="Hidden Plan", slug="hidden-plan", active=False)
+        visible_package = Package.objects.create(
+            name="Visible Plan", slug="visible-plan", active=True)
+
+        public_courses = APIClient().get("/api/courses/").json()
+        admin_courses = self.client.get("/api/courses/").json()
+        self.assertFalse(any(row["id"] == self.hidden.slug for row in public_courses))
+        self.assertTrue(any(row["id"] == self.hidden.slug for row in admin_courses))
+
+        public_packages = APIClient().get("/api/packages/").json()
+        admin_packages = self.client.get("/api/packages/").json()
+        self.assertFalse(any(row["name"] == hidden_package.name for row in public_packages))
+        self.assertTrue(any(row["name"] == hidden_package.name for row in admin_packages))
+        self.assertTrue(any(row["name"] == visible_package.name for row in public_packages))
+
     def test_teacher_endpoint_accepts_teacher_id_and_publishes_courses(self):
         res = self.client.post("/api/teachers/%d/set_courses/" % self.profile.pk,
                                {"courses": [self.course.slug]}, format="json")
