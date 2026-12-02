@@ -1178,18 +1178,26 @@ class LessonPermissionTests(TestCase):
         self.adm.refresh_from_db()
         self.assertEqual(self.adm.attendance, 0)
 
-    def test_attendance_is_counted_only_once_per_lesson_and_student(self):
-        lesson = self.make_lesson(when=timezone.now())
-        lesson.student_uid = self.parent.id
-        lesson.save(update_fields=["student_uid"])
-        self.client.force_authenticate(self.parent)
+    def test_student_attendance_is_counted_only_once_per_lesson(self):
+        child = make_user("attendance-once-child@example.com", "student",
+                          "Attendance Child", parent=self.parent)
+        admission = Admission.objects.create(
+            user=child, parent=self.parent, code="NQ-ATTENDONCE",
+            course=self.course.name)
+        lesson = Lesson.objects.create(
+            teacher=self.teacher, teacher_name=self.teacher.name,
+            student_code=admission.code, student_uid=child.id,
+            starts_at=timezone.now(), duration_min=30, status="scheduled",
+            room="class-attendance-once")
+        student_client = APIClient()
+        student_client.force_authenticate(child)
         payload = {"room": lesson.room}
-        first = self.client.post("/api/lessons/mark_attendance/", payload, format="json")
-        second = self.client.post("/api/lessons/mark_attendance/", payload, format="json")
+        first = student_client.post("/api/lessons/mark_attendance/", payload, format="json")
+        second = student_client.post("/api/lessons/mark_attendance/", payload, format="json")
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
-        self.adm.refresh_from_db()
-        self.assertEqual(self.adm.attendance, 1)
+        admission.refresh_from_db()
+        self.assertEqual(admission.attendance, 1)
 
     def test_open_lesson_cannot_be_edited_or_deleted(self):
         lesson = self.make_lesson(status="live", when=timezone.now())
