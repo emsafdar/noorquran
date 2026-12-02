@@ -890,6 +890,25 @@ class LessonPermissionTests(TestCase):
         self.assertEqual(self.client.post("/api/lessons/%d/cancel/" % own.pk).status_code, 403)
 
 
+    def test_attendance_role_is_derived_from_token_not_request_body(self):
+        lesson = self.make_lesson(when=timezone.now())
+        Invoice.objects.create(
+            student=self.parent, student_code=self.adm.code,
+            title="Unpaid class fee", amount=10, status="unpaid")
+
+        self.client.force_authenticate(self.other)
+        stranger = self.client.post("/api/lessons/mark_attendance/", {
+            "room": lesson.room, "role": "observer",
+        }, format="json")
+        self.assertEqual(stranger.status_code, 403)
+
+        self.client.force_authenticate(self.parent)
+        spoofed = self.client.post("/api/lessons/mark_attendance/", {
+            "room": lesson.room, "role": "observer",
+        }, format="json")
+        self.assertEqual(spoofed.status_code, 402)
+
+
     def test_teacher_can_schedule_only_a_linked_student(self):
         self.adm.teacher = self.teacher.name
         self.adm.save(update_fields=["teacher"])
