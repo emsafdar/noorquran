@@ -1952,6 +1952,10 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             cr.save(update_fields=["status","assigned_teacher","selected_slot","rejected_teachers"])
             notify_admins("availability", "%s rejected proposed teacher for %s (%s). Please assign another teacher." % (cr.admission.user.name, cr.course, cr.admission.code))
             return Response({"ok": True, "request": ClassRequestSerializer(cr, context={"request": request}).data})
+        # The proposed teacher may have been unpublished or had courses changed
+        # while the family was reviewing the proposal.
+        if not cr.assigned_teacher_id or not teacher_matches_course(cr.assigned_teacher, cr.course):
+            return Response({"error": "teacher_course_mismatch"}, status=400)
         # approved - move to ready and finalize assignment with selected teacher/slot
         cr.status = "ready"
         cr.save(update_fields=["status"])
@@ -2117,6 +2121,8 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
                 auto = True
                 if not teacher:
                     return Response({"error": "no_teacher"}, status=400)
+        if not teacher_matches_course(teacher, cr.course):
+            return Response({"error": "teacher_course_mismatch"}, status=400)
 
         start = from_ms(slot.start_ts)
         dur = clamp_minutes(slot.duration_min or cr.duration_min, 30)
