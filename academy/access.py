@@ -160,3 +160,27 @@ def role_for_room(user):
     if user.role == "student":
         return "student"
     return "observer"
+
+
+def parent_observer_student_uid(parent, lesson, student_code):
+    """Return the linked child's user id only when that child belongs to this lesson."""
+    if not parent or getattr(parent, "role", None) != "parent":
+        return None
+    code = str(student_code or "").strip()[:64]
+    if not code:
+        return None
+    admission = Admission.objects.select_related("user").filter(code=code).first()
+    if not admission or not (
+            admission.parent_id == parent.id or
+            getattr(admission.user, "parent_id", None) == parent.id):
+        return None
+    lesson_codes = {str(lesson.student_code or "")}
+    if lesson.admission_id:
+        lesson_codes.add(str(lesson.admission.code or ""))
+    for entry in (lesson.roster or []):
+        if isinstance(entry, dict):
+            lesson_codes.add(str(entry.get("studentId") or ""))
+    lesson_codes.discard("")
+    if code not in lesson_codes and lesson.student_uid != admission.user_id:
+        return None
+    return admission.user_id
