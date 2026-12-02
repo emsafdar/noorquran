@@ -1631,6 +1631,20 @@ class ClassroomWebsocketTests(TransactionTestCase):
             self.assertEqual(received["fromName"], "Teacher One")
             self.assertEqual(received["fromId"], teacher_roster["you"])
             self.assertNotEqual(received["fromId"], "teacher-spoof")
+
+            await teacher.send_json_to({
+                "t": "signal", "room": self.room, "to": parent_roster["you"],
+                "from": "parent-spoof", "payload": {"type": "offer", "sdp": "fake-sdp"},
+            })
+            signal = None
+            for _ in range(3):
+                event = await parent.receive_json_from()
+                if event.get("kind") == "signal":
+                    signal = event
+                    break
+            self.assertIsNotNone(signal)
+            self.assertEqual(signal["from"], teacher_roster["you"])
+            self.assertNotEqual(signal["from"], "parent-spoof")
             await parent.disconnect()
             await teacher.disconnect()
         async_to_sync(run)()
