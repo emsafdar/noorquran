@@ -648,10 +648,10 @@ class ContentView(APIView):
         return Response({
             "ok": True,
             "settings": k,
-            "faqs": FaqSerializer(Faq.objects.all(), many=True).data,
-            "slots": SlotSerializer(Slot.objects.all(), many=True).data,
-            "steps": StepSerializer(Step.objects.all(), many=True).data,
-            "news": NewsSerializer(NewsItem.objects.all(), many=True).data,
+            "faqs": FaqSerializer(Faq.objects.filter(active=True), many=True).data,
+            "slots": SlotSerializer(Slot.objects.filter(active=True), many=True).data,
+            "steps": StepSerializer(Step.objects.filter(active=True), many=True).data,
+            "news": NewsSerializer(NewsItem.objects.filter(active=True), many=True).data,
             "pages": PageSerializer(Page.objects.all(), many=True).data,
             "kpis": k["kpis"],
         })
