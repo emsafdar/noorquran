@@ -6,5 +6,11 @@
     "config/asgi.py": {
       "maxDuration": 300
     }
-  }
+  },
+  "crons": [
+    {
+      "path": "/api/cron/lesson-lifecycle/",
+      "schedule": "* * * * *"
+    }
+  ]
 }
