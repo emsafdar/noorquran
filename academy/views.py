@@ -1686,7 +1686,8 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
 
     def _expire_stale(self):
         ClassRequest.objects.filter(
-            status__in=("open", "ready"), expires_at__lt=timezone.now(),
+            status__in=("open", "ready", "awaiting_student_slot", "awaiting_student_approval"),
+            expires_at__lt=timezone.now(),
         ).update(status="expired")
 
     def list(self, request, *args, **kwargs):
@@ -1750,7 +1751,9 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             return Response({"error": "bad_package"}, status=400)
         course = requested_course or adm.course or (pkg.course.name if pkg and pkg.course_id else "") or "Quran Class"
         existing_open = ClassRequest.objects.filter(
-                admission=adm, course=course, status__in=("open", "ready")).order_by("-created_at").first()
+                admission=adm, course=course,
+                status__in=("open", "ready", "awaiting_student_slot", "awaiting_student_approval")
+            ).order_by("-created_at").first()
         if existing_open:
             return Response({"ok": True, "request": ClassRequestSerializer(existing_open, context={"request": request}).data, "existing": True})
         dur = clamp_minutes((pkg.duration_min if pkg else None) or d.get("durMin") or d.get("durationMin"), 30)
