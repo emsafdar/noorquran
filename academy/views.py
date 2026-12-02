@@ -1298,6 +1298,7 @@ class AdmissionViewSet(viewsets.ModelViewSet):
                             return Response({"error": "email_taken"}, status=400)
                         parent.email = email_value
                         parent.save(update_fields=["email"])
+                        Admission.objects.filter(parent=parent).update(email=email_value)
                 elif email_value != (u.email or "").strip().lower():
                     if User.objects.filter(email__iexact=email_value).exclude(pk=u.pk).exists():
                         return Response({"error": "email_taken"}, status=400)
