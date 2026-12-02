@@ -3469,6 +3469,17 @@ class MaterialViewSet(viewsets.ModelViewSet):
             return [IsAdmin()]
         return [IsTeacherOrAdmin()]
 
+    def get_object(self):
+        material = super().get_object()
+        me = self.request.user
+        if self.action in ("update", "partial_update") and me.role == "teacher":
+            aliases = {norm_text(n) for n in teacher_name_aliases(me)}
+            if norm_text(material.by) not in aliases:
+                raise PermissionDenied("Only the material author or an admin can edit it.")
+            if material.course and not teacher_matches_course(me, material.course):
+                raise PermissionDenied("course_mismatch")
+        return material
+
     def list(self, request, *args, **kwargs):
         return Response({"ok": True, "materials": MaterialSerializer(
             self.get_queryset()[:200], many=True).data})
@@ -3478,7 +3489,21 @@ class MaterialViewSet(viewsets.ModelViewSet):
         kind = str(d.get("kind") or "text")[:16]
         if kind not in ("text", "link", "video"):
             kind = "text"
+        course = str(d.get("course") or "").strip()
+        if (self.request.user.role == "teacher" and course and
+                not teacher_matches_course(self.request.user, course)):
+            raise serializers.ValidationError("course_mismatch")
         serializer.save(kind=kind, by=self.request.user.name)
+
+    def perform_update(self, serializer):
+        me = self.request.user
+        course = str(serializer.validated_data.get(
+            "course", serializer.instance.course) or "").strip()
+        if me.role == "teacher":
+            if course and not teacher_matches_course(me, course):
+                raise serializers.ValidationError("course_mismatch")
+            serializer.validated_data.pop("by", None)
+        serializer.save()
 
 
 class ComplaintViewSet(viewsets.ModelViewSet):
