@@ -311,6 +311,18 @@ class StudentOnboardingTests(TestCase):
         self.adm.refresh_from_db()
         self.assertEqual(self.adm.teacher, "Teacher One")
 
+    def test_schedule_rejects_teacher_not_assigned_to_course(self):
+        unassigned = make_user(
+            "unassigned-course-teacher@example.com", "teacher", "Unassigned Course Teacher")
+        TeacherProfile.objects.create(user=unassigned, active=True)
+        res = self.client.post("/api/lessons/schedule/", {
+            "studentId": self.adm.code, "course": "Noorani Qaida",
+            "teacher": unassigned.name, "startTs": self.start, "durMin": 30,
+        }, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.json()["error"], "teacher_course_mismatch")
+        self.assertFalse(Lesson.objects.filter(student_code=self.adm.code).exists())
+
     def test_schedule_without_a_teacher_stays_requested(self):
         res = self.client.post("/api/lessons/schedule/", {
             "studentId": self.adm.code, "course": "Course Nobody Teaches",
