@@ -1296,6 +1296,12 @@ class AdmissionViewSet(viewsets.ModelViewSet):
         if existing_user:
             if existing_user.role == "parent":
                 parent = existing_user
+                existing_admission = Admission.objects.filter(
+                    parent=parent, user__name__iexact=name, course__iexact=course
+                ).first()
+                if existing_admission:
+                    return Response({"ok": True, "id": existing_admission.code,
+                                     "existing": True})
                 child_email = "%s+%s@child.local" % (
                     parent.email.split("@")[0], secrets.token_hex(3))
                 user = User.objects.create_user(
@@ -1306,6 +1312,11 @@ class AdmissionViewSet(viewsets.ModelViewSet):
                 email = parent.email
             elif existing_user.role == "student":
                 user = existing_user
+                existing_admission = Admission.objects.filter(
+                    user=user, course__iexact=course).first()
+                if existing_admission:
+                    return Response({"ok": True, "id": existing_admission.code,
+                                     "existing": True})
                 parent = user.parent
                 if parent:
                     parent_name = parent.name
