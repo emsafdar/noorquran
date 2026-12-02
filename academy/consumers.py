@@ -8,6 +8,7 @@ the token user must belong to the lesson and the lesson must be open.
 Set REDIS_URL to a hosted Redis instance so group broadcasts reach every
 server instance. Roster presence below is held in each process.
 """
+import json
 import re
 import secrets
 
@@ -100,6 +101,8 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
                  "room": self.room, "clientId": info.get("clientId"),
                  "name": info.get("name"), "role": info.get("role")},
             )
+        if not ROOMS.get(group):
+            ROOMS.pop(group, None)
 
     async def receive_json(self, content):
         if not isinstance(content, dict):
@@ -146,6 +149,9 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
         data["fromId"] = self.client_id
         data["fromName"] = self.server_name
         data["role"] = self.server_role
+        data["room"] = self.room
+        if len(json.dumps(data, separators=(",", ":"))) > 65536:
+            return
         if kind == "chat":
             data["text"] = str(data.get("text") or "")[:2000]
             if not data["text"]:
@@ -164,7 +170,7 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
         )
 
     async def room_event(self, event):
-        if event.get("sender") == self.channel_name and event.get("event") != "join":
+        if event.get("sender") == self.channel_name:
             return
         ev = event.get("event")
         if ev in ("join", "leave"):
