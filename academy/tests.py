@@ -3014,3 +3014,119 @@ class PublicContentVisibilityTests(TestCase):
         admin_faqs = admin_client.get("/api/faqs/").json()
         self.assertEqual(len(admin_faqs), 2)
 
+
+class ProductionLearningJourneyTests(TestCase):
+    """Exercise the customer journey across the same REST endpoints used by the UI."""
+
+    def test_registration_payment_scheduling_attendance_and_progress(self):
+        course = Course.objects.create(name="Journey Tajweed", fee=100)
+        package = Package.objects.create(
+            name="Journey Monthly", slug="journey-monthly", course=course,
+            price=100, duration_min=30)
+        teacher = make_user(
+            "journey-teacher@example.com", "teacher", "Journey Teacher")
+        profile = TeacherProfile.objects.create(
+            user=teacher, name=teacher.name, active=True)
+        profile.courses.set([course])
+        admin = make_user(
+            "journey-admin@example.com", "admin", "Journey Admin", is_staff=True)
+
+        # 1. Public family registration creates a parent, child and admission.
+        public = APIClient()
+        signup = public.post("/api/auth/family-signup/", {
+            "kind": "family",
+            "name": "Journey Parent",
+            "email": "journey-parent@example.com",
+            "password": "parent-pass-123",
+            "kids": [{
+                "name": "Journey Student",
+                "password": "student-pass-123",
+                "course": course.name,
+                "package": package.slug,
+            }],
+        }, format="json")
+        self.assertEqual(signup.status_code, 200, signup.json())
+        student_data = signup.json()["students"][0]
+        admission = Admission.objects.get(code=student_data["id"])
+        parent = User.objects.get(email="journey-parent@example.com")
+        self.assertEqual(admission.parent_id, parent.id)
+        self.assertEqual(admission.user.name, "Journey Student")
+
+        # 2. Package selection creates an unpaid invoice; parent requests cash,
+        #    and only an admin can confirm receipt.
+        invoice_ref = student_data["invoiceRef"]
+        self.assertTrue(invoice_ref)
+        invoice = Invoice.objects.get(ref=invoice_ref)
+        self.assertEqual(invoice.status, "unpaid")
+        parent_client = APIClient()
+        parent_client.force_authenticate(parent)
+        cash_request = parent_client.post(
+            "/api/invoices/%s/request_cash/" % invoice_ref, format="json")
+        self.assertEqual(cash_request.status_code, 200, cash_request.json())
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.status, "pending_cash")
+
+        admin_client = APIClient()
+        admin_client.force_authenticate(admin)
+        confirmed = admin_client.post(
+            "/api/invoices/%s/pay/" % invoice_ref,
+            {"method": "cash"}, format="json")
+        self.assertEqual(confirmed.status_code, 200, confirmed.json())
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.status, "paid")
+
+        # 3. Admin schedules the selected teacher for the registered student.
+        start_ts = int((timezone.now() + timedelta(minutes=5)).timestamp() * 1000)
+        scheduled = admin_client.post("/api/lessons/schedule/", {
+            "studentId": admission.code,
+            "course": course.name,
+            "teacher": teacher.name,
+            "startTs": start_ts,
+            "durMin": 30,
+        }, format="json")
+        self.assertEqual(scheduled.status_code, 201, scheduled.json())
+        lesson_data = scheduled.json()["lesson"]
+        lesson = Lesson.objects.get(pk=lesson_data["id"].split("-")[1])
+        self.assertEqual(lesson.teacher_id, teacher.id)
+        self.assertEqual(lesson.student_code, admission.code)
+        self.assertEqual(lesson.status, "scheduled")
+
+        # 4. Student logs in with the Student ID and joins the correct room.
+        student_client = APIClient()
+        login = student_client.post("/api/auth/login/", {
+            "email": admission.code,
+            "password": "student-pass-123",
+        }, format="json")
+        self.assertEqual(login.status_code, 200, login.json())
+        student_client.credentials(
+            HTTP_AUTHORIZATION="Token " + login.json()["token"])
+        joined = student_client.post("/api/lessons/mark_attendance/", {
+            "room": lesson.room,
+            "role": "teacher",  # untrusted client role must not override the student token
+            "studentId": admission.code,
+        }, format="json")
+        self.assertEqual(joined.status_code, 200, joined.json())
+        self.assertTrue(joined.json()["matched"])
+        lesson.refresh_from_db()
+        self.assertEqual(lesson.attended.get(admission.code), 1)
+        admission.refresh_from_db()
+        self.assertEqual(admission.attendance, 1)
+
+        # 5. Assigned teacher records learning progress; the family can read it.
+        teacher_client = APIClient()
+        teacher_client.force_authenticate(teacher)
+        saved = teacher_client.post("/api/admissions/update_progress/", {
+            "studentId": admission.code,
+            "sabaq": "Surah Al-Fatiha",
+            "sabqi": "Previous lesson revision",
+            "manzil": "Last week's revision",
+            "note": "Good progress",
+        }, format="json")
+        self.assertEqual(saved.status_code, 200, saved.json())
+
+        progress = parent_client.get(
+            "/api/admissions/progress_value/?studentId=%s" % admission.code)
+        self.assertEqual(progress.status_code, 200, progress.json())
+        self.assertEqual(progress.json()["progress"]["sabaq"], "Surah Al-Fatiha")
+        self.assertEqual(progress.json()["progress"]["attendance"], 1)
+        self.assertEqual(progress.json()["progress"]["note"], "Good progress")
