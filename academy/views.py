@@ -2939,6 +2939,7 @@ class LessonViewSet(viewsets.ModelViewSet):
             lesson_codes.add(matched.admission.code)
         lesson_codes.update(s.get("studentId") for s in (matched.roster or []) if s.get("studentId"))
         lesson_codes.discard(None)
+        my_lesson_codes = my_codes & lesson_codes
         direct_student = matched.student_uid == me.id
         if (me.role == "parent" and matched.student_uid and not direct_student):
             direct_student = User.objects.filter(
@@ -2989,12 +2990,21 @@ class LessonViewSet(viewsets.ModelViewSet):
             else:
                 matched.s_in = now_ms
                 linked_code = (matched.admission.code if matched.admission_id else "")
-                who = (matched.student_code or linked_code)
-                if who not in my_codes:
-                    who = ""
-                if not who:
-                    who = next((s.get("studentId") for s in (matched.roster or [])
-                                if s.get("studentId") in my_codes), "")
+                requested_code = str(d.get("studentId") or "").strip()[:40]
+                if requested_code:
+                    if requested_code not in my_lesson_codes:
+                        return Response({"error": "student_not_in_lesson"}, status=403)
+                    who = requested_code
+                else:
+                    linked_code = matched.student_code or linked_code
+                    if linked_code in my_lesson_codes:
+                        who = linked_code
+                    elif len(my_lesson_codes) == 1:
+                        who = next(iter(my_lesson_codes))
+                    elif len(my_lesson_codes) > 1:
+                        return Response({"error": "student_selection_required"}, status=400)
+                    else:
+                        who = ""
                 if who:
                     att = matched.attended or {}
                     if not att.get(who):
