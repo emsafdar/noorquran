@@ -2353,7 +2353,7 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         notify_family(cr, "lesson", msg)
         return Response({
             "ok": True,
-            "lesson": LessonSerializer(lesson).data,
+            "lesson": LessonSerializer(lesson, context={"request": request}).data,
             "request": ClassRequestSerializer(cr, context={"request": request}).data,
         }, status=201)
 
@@ -2506,7 +2506,7 @@ class LessonViewSet(viewsets.ModelViewSet):
                     and now <= l.starts_at + timedelta(minutes=l.duration_min + 30)}
         for l in lessons:
             l.live = l.id in live_ids
-        ctx = {"live_ids": live_ids}
+        ctx = {"live_ids": live_ids, "request": request}
         return Response({"ok": True, "lessons": LessonSerializer(lessons, many=True, context=ctx).data})
 
     @action(detail=False, methods=["post"], permission_classes=[IsTeacherOrAdmin])
@@ -2595,7 +2595,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         if not teacher:
             notify_admins("lesson", "Class needs a teacher: %s for %s."
                           % (lesson.course, student_code or "group"))
-        return Response({"ok": True, "lesson": LessonSerializer(lesson).data}, status=201)
+        return Response({"ok": True, "lesson": LessonSerializer(lesson, context={"request": request}).data}, status=201)
 
     @action(detail=False, methods=["post"])
     @transaction.atomic
@@ -2666,7 +2666,7 @@ class LessonViewSet(viewsets.ModelViewSet):
             notify(adm.user, "lesson", family_text)
         if adm and adm.parent_id and adm.parent_id != adm.user_id:
             notify(adm.parent, "lesson", family_text)
-        return Response({"ok": True, "lesson": LessonSerializer(lesson).data}, status=201)
+        return Response({"ok": True, "lesson": LessonSerializer(lesson, context={"request": request}).data}, status=201)
 
     @action(detail=True, methods=["post"])
     @transaction.atomic
@@ -2749,7 +2749,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         elif lesson.student_uid:
             notify(User.objects.get(pk=lesson.student_uid), "lesson",
                    "Class confirmed: %s with %s." % (lesson.course, teacher.name))
-        return Response({"ok": True, "lesson": LessonSerializer(lesson).data})
+        return Response({"ok": True, "lesson": LessonSerializer(lesson, context={"request": request}).data})
 
     @action(detail=True, methods=["post"])
     @transaction.atomic
@@ -2877,7 +2877,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         lesson.lesson_type = "group"
         lesson.roster = roster
         lesson.save()
-        return Response({"ok": True, "lesson": LessonSerializer(lesson).data})
+        return Response({"ok": True, "lesson": LessonSerializer(lesson, context={"request": request}).data})
 
     @action(detail=True, methods=["post"])
     @transaction.atomic
@@ -2901,7 +2901,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         roster.pop(idx)
         lesson.roster = roster
         lesson.save()
-        return Response({"ok": True, "lesson": LessonSerializer(lesson).data})
+        return Response({"ok": True, "lesson": LessonSerializer(lesson, context={"request": request}).data})
 
     @action(detail=False, methods=["post"])
     @transaction.atomic
