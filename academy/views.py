@@ -1113,29 +1113,25 @@ class AdmissionViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
+        u = self.request.user
+        if not (u.role == "admin" or u.is_staff):
+            if u.role == "teacher":
+                qs = qs.filter(code__in=teacher_student_codes(u))
+            elif u.role == "parent":
+                qs = qs.filter(Q(user=u) | Q(parent=u))
+            else:
+                qs = qs.filter(user=u)
+        code = self.request.query_params.get("code")
+        if code:
+            qs = qs.filter(code=code)
+        # Apply the optional response cap only after the authorization filter.
         if self.action == "list":
-            u = self.request.user
-            if not (u.role == "admin" or u.is_staff):
-                if u.role == "teacher":
-                    names = {u.name}
-                    try:
-                        names.add(u.profile.display_name())
-                    except TeacherProfile.DoesNotExist:
-                        pass
-                    qs = qs.filter(Q(user=u) | Q(teacher__in=names))
-                elif u.role == "parent":
-                    qs = qs.filter(Q(user=u) | Q(parent=u))
-                else:
-                    qs = qs.filter(user=u)
             limit = self.request.query_params.get("limit")
             if limit:
                 try:
                     qs = qs[:max(1, min(80, int(limit)))]
-                except ValueError:
+                except (TypeError, ValueError):
                     pass
-        code = self.request.query_params.get("code")
-        if code:
-            qs = qs.filter(code=code)
         return qs
 
     def list(self, request, *args, **kwargs):
@@ -1143,8 +1139,9 @@ class AdmissionViewSet(viewsets.ModelViewSet):
             policy.apply_unpaid_enforcement()
         except Exception:
             pass
+        # Count the full authorized queryset before applying the display limit.
+        total = self.get_queryset().count()
         qs = self.get_queryset()
-        total = Admission.objects.count()
         return Response({"ok": True, "regs": AdmissionSerializer(qs, many=True).data, "total": total})
 
     @action(detail=False, methods=["get"])
@@ -2819,9 +2816,7 @@ class AssignmentViewSet(viewsets.ModelViewSet):
         if u.role == "admin" or u.is_staff:
             return qs[:200]
         if u.role == "teacher":
-            names = {u.name}
-            codes = set(Admission.objects.filter(teacher__in=names).values_list("code", flat=True))
-            return qs.filter(student_code__in=codes)[:200]
+            return qs.filter(student_code__in=teacher_student_codes(u))[:200]
         codes = set(Admission.objects.filter(
             Q(user=u) | Q(parent=u) | Q(email=u.email)).values_list("code", flat=True))
         return qs.filter(student_code__in=codes)[:200]
@@ -2832,8 +2827,11 @@ class AssignmentViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         d = self.request.data
         code = str(d.get("studentId") or "")[:40]
-        if not reg_owner(code):
+        adm = reg_owner(code)
+        if not adm:
             raise serializers.ValidationError("bad_student")
+        if self.request.user.role == "teacher" and code not in teacher_student_codes(self.request.user):
+            raise serializers.ValidationError("forbidden_student")
         try:
             due_ts = int(d.get("dueTs") or 0)
         except (TypeError, ValueError):
@@ -2942,9 +2940,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         if u.role == "admin" or u.is_staff:
             scoped = qs
         elif u.role == "teacher":
-            names = {u.name}
-            codes = set(Admission.objects.filter(teacher__in=names).values_list("code", flat=True))
-            scoped = qs.filter(student_code__in=codes)
+            scoped = qs.filter(student_code__in=teacher_student_codes(u))
         else:
             codes = set(Admission.objects.filter(
                 Q(user=u) | Q(parent=u) | Q(email=u.email)
@@ -2969,6 +2965,8 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         adm = reg_owner(code)
         if not adm:
             return Response({"error": "bad_student"}, status=400)
+        if me.role == "teacher" and code not in teacher_student_codes(me):
+            return Response({"error": "forbidden_student"}, status=403)
         try:
             amount = max(1, min(10000, int(d.get("amount") or 0)))
         except (TypeError, ValueError):
@@ -2979,6 +2977,8 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             due_ts = ms_now() + 7 * 86400000
         ref = str(d.get("id") or "")
         inv = Invoice.objects.filter(ref=ref).first() if ref else None
+        if inv and me.role == "teacher" and inv.student_code not in teacher_student_codes(me):
+            return Response({"error": "forbidden_invoice"}, status=403)
         note = str(d.get("note") or "")[:300]
         title = str(d.get("title") or "")[:120] or "Monthly fee"
         admission_fee = bool(d.get("admission"))
