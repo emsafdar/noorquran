@@ -1343,6 +1343,8 @@ class BookingViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def decide(self, request, pk=None):
         b = self.get_object()
+        if b.status != "open":
+            return Response({"error": "already_decided"}, status=400)
         if not request.data.get("approve", True):
             b.status = "rejected"
             b.decided_at = timezone.now()
