@@ -991,6 +991,24 @@ class LessonPermissionTests(TestCase):
         self.assertEqual(spoofed.status_code, 402)
 
 
+    def test_legacy_teacher_name_keeps_existing_lessons_accessible_after_rename(self):
+        self.teacher_profile.name = "Legacy Teacher Name"
+        self.teacher_profile.save(update_fields=["name"])
+        lesson = Lesson.objects.create(
+            teacher=None, teacher_name="Legacy Teacher Name",
+            student_code=self.adm.code, starts_at=timezone.now() + timedelta(days=1),
+            duration_min=30, status="scheduled", room="class-legacy-teacher")
+        self.client.force_authenticate(self.teacher)
+
+        lessons = self.client.get("/api/lessons/")
+        self.assertEqual(lessons.status_code, 200)
+        self.assertTrue(any(row["id"] == "L-%d" % lesson.id
+                            for row in lessons.json()["lessons"]))
+        admissions = self.client.get("/api/admissions/")
+        self.assertEqual(admissions.status_code, 200)
+        self.assertIn(self.adm.code, [row["id"] for row in admissions.json()["regs"]])
+        self.assertTrue(user_can_join_lesson(self.teacher, lesson))
+
     def test_teacher_can_schedule_only_a_linked_student(self):
         self.adm.teacher = self.teacher.name
         self.adm.save(update_fields=["teacher"])
