@@ -1080,6 +1080,7 @@ class LessonPermissionTests(TestCase):
         self.assertTrue(user_can_join_lesson(self.teacher, lesson))
 
     def test_teacher_must_use_validated_schedule_action_for_new_lessons(self):
+        before = Lesson.objects.count()
         self.client.force_authenticate(self.teacher)
         response = self.client.post("/api/lessons/", {
             "lesson_type": "group", "course": "Noorani Qaida",
@@ -1089,7 +1090,7 @@ class LessonPermissionTests(TestCase):
         }, format="json")
         self.assertEqual(response.status_code, 405)
         self.assertEqual(response.json()["error"], "use_schedule_endpoint")
-        self.assertFalse(Lesson.objects.filter(room="").exists())
+        self.assertEqual(Lesson.objects.count(), before)
 
     def test_teacher_can_schedule_only_a_linked_student(self):
         self.adm.teacher = self.teacher.name
