@@ -3076,12 +3076,20 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         if u.role == "admin" or u.is_staff:
             scoped = qs
         elif u.role == "teacher":
-            scoped = qs.filter(student_code__in=teacher_student_codes(u))
+            codes = teacher_student_codes(u)
+            student_ids = Admission.objects.filter(code__in=codes).values_list("user_id", flat=True)
+            scoped = qs.filter(
+                Q(student_code__in=codes) | Q(student_uid__in=student_ids) |
+                Q(student_id__in=student_ids))
         else:
-            codes = set(Admission.objects.filter(
-                Q(user=u) | Q(parent=u) | Q(email=u.email)
-            ).values_list("code", flat=True))
-            scoped = qs.filter(Q(student=u) | Q(student_code__in=codes))
+            admissions = Admission.objects.filter(
+                Q(user=u) | Q(parent=u) | Q(email=u.email))
+            codes = admissions.values_list("code", flat=True)
+            student_ids = admissions.values_list("user_id", flat=True)
+            scoped = qs.filter(
+                Q(student=u) | Q(student_code__in=codes) |
+                Q(student_uid__in=student_ids) | Q(student_id__in=student_ids) |
+                Q(student__parent=u))
         # Never slice here: detail actions call get_object(), which filters the
         # queryset by `ref` and Django forbids filtering a sliced queryset.
         return scoped[:200] if self.action == "list" else scoped
@@ -3113,7 +3121,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             due_ts = ms_now() + 7 * 86400000
         ref = str(d.get("id") or "")
         inv = Invoice.objects.filter(ref=ref).first() if ref else None
-        if inv and me.role == "teacher" and inv.student_code not in teacher_student_codes(me):
+        if inv and me.role == "teacher" and not self.get_queryset().filter(pk=inv.pk).exists():
             return Response({"error": "forbidden_invoice"}, status=403)
         note = str(d.get("note") or "")[:300]
         title = str(d.get("title") or "")[:120] or "Monthly fee"
