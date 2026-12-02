@@ -2999,7 +2999,9 @@ class LessonViewSet(viewsets.ModelViewSet):
 
         # Never trust the role supplied by the browser. Derive it from the
         # authenticated account and the matched lesson membership.
-        if staff:
+        if staff or me.role == "parent":
+            if not in_lesson and not staff:
+                return Response({"error": "forbidden"}, status=403)
             role = "observer"
         elif teacher:
             if not is_lesson_teacher:
