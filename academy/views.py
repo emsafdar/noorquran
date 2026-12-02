@@ -2488,8 +2488,10 @@ class LessonViewSet(viewsets.ModelViewSet):
         u = self.request.user
         # lazy auto-end
         now = timezone.now()
+        # A live lesson must not be auto-ended: the teacher still owes its
+        # progress report and homework. Only stale, never-started bookings expire.
         Lesson.objects.filter(
-            status__in=("scheduled", "live"),
+            status="scheduled",
             starts_at__lt=now - timedelta(minutes=120)).update(status="ended")
         try:
             frm = int(self.request.query_params.get("from", 0))
