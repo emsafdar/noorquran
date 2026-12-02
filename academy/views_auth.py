@@ -8,6 +8,8 @@ import secrets
 from asgiref import sync
 from channels.layers import get_channel_layer
 from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.contrib.auth.hashers import check_password, make_password
 from django.db import transaction
 from django.db.models import Avg, Q
@@ -547,10 +549,14 @@ class FamilySignupView(APIView):
         if len(password) < 6:
             return Response({"error": "weak_password"}, status=400)
         if kind == "family":
-            pname = (request.data.get("name") or "").strip()
+            pname = (request.data.get("name") or "").strip()[:80]
             pemail = (request.data.get("email") or "").strip().lower()
             if not pname or not pemail:
                 return Response({"error": "missing_fields"}, status=400)
+            try:
+                validate_email(pemail)
+            except ValidationError:
+                return Response({"error": "bad_email"}, status=400)
             if User.objects.filter(email__iexact=pemail).exists():
                 return Response({"error": "email_taken"}, status=400)
             raw_kids = request.data.get("kids", [])
@@ -588,11 +594,15 @@ class FamilySignupView(APIView):
             except ValueError as exc:
                 return Response({"error": str(exc)}, status=400)
             return Response(payload)
-        name = (request.data.get("name") or "").strip()
+        name = (request.data.get("name") or "").strip()[:80]
         email = (request.data.get("email") or "").strip().lower()
         if not name or not email:
             return Response({"error": "missing_fields"}, status=400)
-        if User.objects.filter(email=email).exists():
+        try:
+            validate_email(email)
+        except ValidationError:
+            return Response({"error": "bad_email"}, status=400)
+        if User.objects.filter(email__iexact=email).exists():
             return Response({"error": "email_taken"}, status=400)
         course = (request.data.get("course") or "")[:60] or "Noorani Qaida"
         args = self._pkg_args(request.data)
