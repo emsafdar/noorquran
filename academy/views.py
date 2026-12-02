@@ -193,6 +193,39 @@ def teacher_student_codes(user):
     return codes
 
 
+def teacher_parent_contact_ids(user):
+    """Parent accounts a teacher may message through their own student links."""
+    if not user or getattr(user, "role", None) != "teacher":
+        return set()
+    codes = teacher_student_codes(user)
+    ids = set()
+    admissions = Admission.objects.filter(code__in=codes).select_related("user", "parent")
+    for adm in admissions:
+        if adm.user_id and adm.user.role == "parent":
+            ids.add(adm.user_id)
+        if adm.parent_id:
+            ids.add(adm.parent_id)
+        if adm.user_id and adm.user.parent_id:
+            ids.add(adm.user.parent_id)
+    return ids
+
+
+def message_recipient_ids(user):
+    """Server-side counterpart of the inbox contact list."""
+    if user.role == "admin" or user.is_staff:
+        return set(User.objects.filter(is_active=True).exclude(pk=user.pk)
+                   .values_list("id", flat=True))
+    if user.role in ("parent", "student"):
+        return set(User.objects.filter(is_active=True, role__in=("teacher", "admin"))
+                   .values_list("id", flat=True))
+    if user.role == "teacher":
+        ids = teacher_parent_contact_ids(user)
+        ids.update(User.objects.filter(is_active=True, role="admin")
+                   .values_list("id", flat=True))
+        return ids
+    return set()
+
+
 def my_admission(user, course=None):
     qs = Admission.objects.filter(Q(user=user) | Q(parent=user)).order_by("-created_at")
     wanted = str(course or "").strip().casefold()
@@ -3171,48 +3204,23 @@ class MessageViewSet(viewsets.ModelViewSet):
             tou = User.objects.get(pk=num(to), is_active=True)
         except (User.DoesNotExist, TypeError, ValueError):
             raise serializers.ValidationError("not_found")
-        if tou.id == self.request.user.id:
+        me = self.request.user
+        if tou.id == me.id:
             raise serializers.ValidationError("bad_request")
-        m = serializer.save(sender=self.request.user, recipient=tou)
+        if tou.id not in message_recipient_ids(me):
+            raise serializers.ValidationError("forbidden_recipient")
+        m = serializer.save(sender=me, recipient=tou)
         notify(tou, "message", "New message from %s: %s."
                % (self.request.user.name, m.text[:80]))
 
     @action(detail=False, methods=["get"])
     def contacts(self, request):
         me = request.user
-        teacher_names = set()
-        if me.role == "teacher":
-            prof = getattr(me, "profile", None)
-            if prof:
-                teacher_names.add(prof.display_name())
-            teacher_names.add(me.name)
-        linked_parent_ids = set()
-        if me.role == "teacher":
-            for adm in Admission.objects.filter(teacher__in=teacher_names):
-                linked_parent_ids.add(adm.user_id)
-                if adm.parent_id:
-                    linked_parent_ids.add(adm.parent_id)
-            for lesson in Lesson.objects.filter(teacher=me):
-                linked_parent_ids.add(lesson.student_uid)
-        out, seen = [], set()
-
-        def add(u):
-            if not u or u.id in seen or u.id == me.id or not u.is_active:
-                return
-            seen.add(u.id)
+        allowed_ids = message_recipient_ids(me)
+        out = []
+        contacts = User.objects.filter(pk__in=allowed_ids, is_active=True).order_by("name")[:200]
+        for u in contacts:
             out.append({"id": uid_of(u), "name": u.name, "role": u.role})
-
-        for u in User.objects.all().order_by("name")[:500]:
-            if me.role == "admin" or me.is_staff:
-                add(u)
-            elif me.role in ("parent", "student") and u.role in ("teacher", "admin"):
-                add(u)
-            elif me.role == "teacher" and u.role == "admin":
-                add(u)
-            elif me.role == "teacher" and u.role == "parent" and u.id in linked_parent_ids:
-                add(u)
-            if len(out) >= 200:
-                break
         return Response({"ok": True, "contacts": out})
 
     @action(detail=False, methods=["get"])
