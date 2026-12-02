@@ -1178,11 +1178,14 @@ class AdmissionViewSet(viewsets.ModelViewSet):
         qs = self.get_queryset()
         total = qs.count()
         limit = request.query_params.get("limit")
-        if limit:
+        offset = request.query_params.get("offset")
+        if limit not in (None, "") or offset not in (None, ""):
             try:
-                qs = qs[:max(1, min(80, int(limit)))]
+                page_size = max(1, min(200, int(limit or 80)))
+                page_offset = max(0, min(1000000, int(offset or 0)))
+                qs = qs[page_offset:page_offset + page_size]
             except (TypeError, ValueError):
-                pass
+                return Response({"error": "bad_pagination"}, status=400)
         return Response({"ok": True, "regs": AdmissionSerializer(qs, many=True).data, "total": total})
 
     @action(detail=False, methods=["get"])
