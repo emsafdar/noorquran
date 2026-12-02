@@ -872,6 +872,60 @@ class LessonPermissionTests(TestCase):
         self.assertEqual(self.client.post("/api/lessons/%d/cancel/" % own.pk).status_code, 403)
 
 
+    def test_teacher_can_schedule_only_a_linked_student(self):
+        self.adm.teacher = self.teacher.name
+        self.adm.save(update_fields=["teacher"])
+        self.client.force_authenticate(self.teacher)
+        start = int((timezone.now() + timedelta(days=1)).timestamp() * 1000)
+
+        allowed = self.client.post("/api/lessons/schedule/", {
+            "studentId": self.adm.code, "course": "Noorani Qaida", "startTs": start,
+        }, format="json")
+        self.assertEqual(allowed.status_code, 201)
+        lesson = Lesson.objects.get(student_code=self.adm.code)
+        self.assertEqual(lesson.teacher_id, self.teacher.id)
+        self.assertEqual(lesson.student_uid, self.adm.user_id)
+
+        unrelated = Admission.objects.create(
+            user=self.other, code="NQ-OTHER1", course="Noorani Qaida")
+        denied = self.client.post("/api/lessons/schedule/", {
+            "studentId": unrelated.code, "course": "Noorani Qaida",
+            "startTs": start + 3600000,
+        }, format="json")
+        self.assertEqual(denied.status_code, 403)
+
+    def test_teacher_cannot_confirm_another_teachers_lesson(self):
+        lesson = self.make_lesson(status="requested", teacher=None)
+        lesson.teacher_name = ""
+        lesson.save(update_fields=["teacher_name"])
+        self.client.force_authenticate(self.other)
+        denied = self.client.post("/api/lessons/%d/confirm/" % lesson.pk, {}, format="json")
+        self.assertEqual(denied.status_code, 403)
+
+        self.adm.teacher = self.teacher.name
+        self.adm.save(update_fields=["teacher"])
+        self.client.force_authenticate(self.teacher)
+        allowed = self.client.post("/api/lessons/%d/confirm/" % lesson.pk, {}, format="json")
+        self.assertEqual(allowed.status_code, 200)
+        lesson.refresh_from_db()
+        self.assertEqual(lesson.teacher_id, self.teacher.id)
+
+    def test_teacher_can_issue_certificates_only_for_linked_students(self):
+        self.adm.teacher = self.teacher.name
+        self.adm.save(update_fields=["teacher"])
+        unrelated = Admission.objects.create(
+            user=self.other, code="NQ-CERTX1", course="Noorani Qaida")
+        self.client.force_authenticate(self.teacher)
+        denied = self.client.post("/api/certs/issue/", {
+            "studentId": unrelated.code, "course": "Noorani Qaida",
+        }, format="json")
+        self.assertEqual(denied.status_code, 403)
+        allowed = self.client.post("/api/certs/issue/", {
+            "studentId": self.adm.code, "course": "Noorani Qaida",
+        }, format="json")
+        self.assertEqual(allowed.status_code, 200)
+
+
 class AdmissionPrivacyTests(TestCase):
     def setUp(self):
         self.parent = make_user("p@example.com", "parent", "Parent")
