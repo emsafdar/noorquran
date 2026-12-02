@@ -853,6 +853,20 @@ class ClassRequestFlowTests(TestCase):
         self.assertEqual(cr.slots.count(), 0)
         self.assertFalse(Lesson.objects.filter(series_key="CR-%d" % cr.pk).exists())
 
+    def test_new_request_is_not_created_while_teacher_approval_is_pending(self):
+        first = self.make_request()
+        cr_id = first.json()["request"]["id"].split("-")[1]
+        proposed = self.admin_client.post(
+            "/api/class_requests/%s/assign/" % cr_id,
+            {"teacher": self.teacher.name}, format="json")
+        self.assertEqual(proposed.status_code, 200)
+        self.assertEqual(proposed.json()["request"]["status"], "awaiting_student_approval")
+
+        duplicate = self.make_request()
+        self.assertEqual(duplicate.status_code, 200)
+        self.assertTrue(duplicate.json()["existing"])
+        self.assertEqual(ClassRequest.objects.filter(admission=self.adm).count(), 1)
+
     def test_two_or_three_slots_are_required(self):
         res = self.parent_client.post("/api/class_requests/", {
             "studentId": self.adm.code, "package": self.pkg.slug,
