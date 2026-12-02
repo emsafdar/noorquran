@@ -3500,7 +3500,8 @@ class InvoiceViewSet(viewsets.ModelViewSet):
                 return
             fam_key = adm.parent_id or adm.user_id
             kids = Admission.objects.filter(
-                Q(parent_id=fam_key) | Q(user_id=fam_key)).count()
+                Q(parent_id=fam_key) | Q(user_id=fam_key)
+            ).exclude(user_id__isnull=True).values("user_id").distinct().count()
             if kids >= need:
                 inv.amount = max(1, round(amount * (100 - pct) / 100))
                 inv.discount_pct = pct
