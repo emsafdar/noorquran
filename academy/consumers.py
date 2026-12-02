@@ -149,22 +149,27 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
         is_observer = self.server_role == "observer" or self.user.role in ("parent", "admin") or self.user.is_staff
         if is_observer and kind in ("sync", "chat"):
             return
-        if is_observer and kind == "signal":
+        if kind == "signal":
             payload = content.get("payload")
-            if not isinstance(payload, dict) or payload.get("type") not in ("answer", "candidate"):
+            if not isinstance(payload, dict) or payload.get("type") not in (
+                    "offer", "answer", "candidate"):
                 return
             target = str(content.get("to") or "")[:32]
             target_info = next(
                 (v for v in ROOMS.get(self.group, {}).values()
                  if v.get("clientId") == target), None
             )
-            if not target_info or target_info.get("role") not in ("teacher", "student"):
+            if not target_info:
                 return
             if (target_info.get("accountRole") == "parent" and
                     self.user.role == "student" and
                     target_info.get("selectedStudentUid") != self.user.id):
                 # In a group class, a parent receives only the teacher and
                 # their selected child's video stream.
+                return
+            if is_observer and (
+                    payload.get("type") not in ("answer", "candidate") or
+                    target_info.get("role") not in ("teacher", "student")):
                 return
         if kind == "leave":
             info = ROOMS.get(self.group, {}).pop(self.channel_name, None)
