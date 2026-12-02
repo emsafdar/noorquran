@@ -1072,6 +1072,16 @@ class LessonPermissionTests(TestCase):
         lesson.save()
         return lesson
 
+    def test_live_class_is_not_auto_ended_without_teacher_report(self):
+        lesson = self.make_lesson(status="live", when=timezone.now() - timedelta(hours=3))
+        self.client.force_authenticate(self.teacher)
+        response = self.client.get("/api/lessons/")
+        self.assertEqual(response.status_code, 200)
+        lesson.refresh_from_db()
+        self.assertEqual(lesson.status, "live")
+        self.assertEqual(lesson.progress_report, "")
+        self.assertEqual(lesson.homework_detail, "")
+
     def test_only_owner_or_admin_can_edit(self):
         lesson = self.make_lesson()
         self.client.force_authenticate(self.other)
