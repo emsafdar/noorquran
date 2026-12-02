@@ -3857,10 +3857,12 @@ class PayrollViewSet(viewsets.ModelViewSet):
         u = self.request.user
         qs = super().get_queryset()
         if u.role == "admin" or u.is_staff:
-            return qs[:200]
-        if u.role == "teacher":
-            return qs.filter(teacher=u)[:200]
-        return qs.none()
+            scoped = qs
+        elif u.role == "teacher":
+            scoped = qs.filter(teacher=u)
+        else:
+            scoped = qs.none()
+        return scoped[:200] if self.action == "list" else scoped
 
     def list(self, request, *args, **kwargs):
         return Response({"ok": True, "payrolls": PayrollSerializer(self.get_queryset(), many=True).data})
@@ -3868,7 +3870,9 @@ class PayrollViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         d = self.request.data
         try:
-            teacher = User.objects.get(pk=num(d.get("teacherUid") or d.get("teacher")), is_active=True)
+            teacher = User.objects.get(
+                pk=num(d.get("teacherUid") or d.get("teacher")),
+                is_active=True, role="teacher")
         except (User.DoesNotExist, TypeError, ValueError):
             raise serializers.ValidationError("bad_teacher")
         try:
@@ -3877,15 +3881,19 @@ class PayrollViewSet(viewsets.ModelViewSet):
             raise serializers.ValidationError("bad_amount")
         p = serializer.save(teacher=teacher, amount=amount,
                             period=str(d.get("period") or "")[:60] or "Monthly",
-                            note=str(d.get("note") or "")[:300], by=self.request.user.name)
+                            note=str(d.get("note") or "")[:300], by=self.request.user.name,
+                            status="pending", paid_at=None)
         notify(teacher, "salary", "Salary added: $%d for %s." % (amount, p.period))
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def pay(self, request, pk=None):
-        p = self.get_object()
+        p = Payroll.objects.select_for_update().get(pk=self.get_object().pk)
+        if p.status == "paid":
+            return Response({"ok": True, "payroll": PayrollSerializer(p).data})
         p.status = "paid"
         p.paid_at = timezone.now()
-        p.save()
+        p.save(update_fields=["status", "paid_at"])
         notify(p.teacher, "salary", "Salary paid: $%s for %s. Jazakum Allahu Khairan!"
                % (p.amount, p.period))
         return Response({"ok": True, "payroll": PayrollSerializer(p).data})
