@@ -2018,6 +2018,47 @@ class TeacherLinkedStudentScopeTests(TestCase):
         }, format="json")
         self.assertEqual(allowed.status_code, 200)
 
+    def test_teacher_cannot_reassign_invoice_between_linked_admissions(self):
+        other_linked = Admission.objects.create(
+            user=self.student, parent=self.parent, code="NQ-SCOPE4", course="Tajweed")
+        Lesson.objects.create(
+            teacher=self.teacher, teacher_name=self.teacher.name,
+            student_code=other_linked.code, student_uid=self.student.id,
+            starts_at=timezone.now() + timedelta(days=2), status="scheduled")
+        invoice = Invoice.objects.create(
+            student=self.student, student_code=self.linked.code,
+            student_uid=self.student.id, title="Original fee", amount=25)
+
+        response = self.client.post("/api/invoices/save/", {
+            "id": invoice.ref, "studentId": other_linked.code,
+            "amount": 1, "title": "Reassigned fee",
+        }, format="json")
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["error"], "invoice_student_mismatch")
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.student_code, self.linked.code)
+        self.assertEqual(invoice.amount, 25)
+        self.assertEqual(invoice.title, "Original fee")
+
+    def test_teacher_cannot_edit_paid_or_pending_cash_invoice(self):
+        for payment_status in ("paid", "pending_cash"):
+            with self.subTest(status=payment_status):
+                invoice = Invoice.objects.create(
+                    student=self.student, student_code=self.linked.code,
+                    student_uid=self.student.id, title="Protected fee",
+                    amount=30, status=payment_status)
+                response = self.client.post("/api/invoices/save/", {
+                    "id": invoice.ref, "studentId": self.linked.code,
+                    "amount": 1, "title": "Changed fee",
+                }, format="json")
+                self.assertEqual(response.status_code, 403)
+                self.assertEqual(response.json()["error"], "invoice_not_editable")
+                invoice.refresh_from_db()
+                self.assertEqual(invoice.status, payment_status)
+                self.assertEqual(invoice.amount, 30)
+                self.assertEqual(invoice.title, "Protected fee")
+
 class InboxRecipientScopeTests(TestCase):
     def setUp(self):
         self.teacher = make_user("inbox-teacher@example.com", "teacher", "Inbox Teacher")
