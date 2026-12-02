@@ -16,7 +16,8 @@ from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from rest_framework.authtoken.models import Token
 
-from .access import lesson_for_room, role_for_room, user_can_join_lesson
+from .access import (lesson_for_room, role_for_room, user_can_join_lesson,
+                    parent_observer_student_uid)
 
 # room_group -> {channel_name: {clientId, name, role}}
 ROOMS = {}
@@ -78,6 +79,7 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
             return
 
         self.user = user
+        self.lesson = lesson
         # Never take identity, role or display name from the client.
         self.server_role = role_for_room(user)
         self.server_name = (user.name or "Student")[:60]
@@ -115,7 +117,19 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
             existing = members_for_room.get(self.channel_name)
             info = existing or {"clientId": self.client_id,
                                  "name": self.server_name,
-                                 "role": self.server_role}
+                                 "role": self.server_role,
+                                 "userId": self.user.id,
+                                 "accountRole": self.user.role}
+            if self.user.role == "parent":
+                selected_code = str(content.get("studentId") or "")[:64]
+                selected_uid = await database_sync_to_async(parent_observer_student_uid)(
+                    self.user, self.lesson, selected_code)
+                if not selected_uid:
+                    await self.send_json({"kind": "error",
+                                          "error": "child_not_in_class",
+                                          "message": "Select your own child who is enrolled in this class."})
+                    return
+                info["selectedStudentUid"] = selected_uid
             members_for_room[self.channel_name] = info
             members = [{"id": v["clientId"], "name": v["name"], "role": v["role"]}
                        for v in members_for_room.values() if v.get("clientId")]
@@ -145,6 +159,12 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
                  if v.get("clientId") == target), None
             )
             if not target_info or target_info.get("role") not in ("teacher", "student"):
+                return
+            if (target_info.get("accountRole") == "parent" and
+                    self.user.role == "student" and
+                    target_info.get("selectedStudentUid") != self.user.id):
+                # In a group class, a parent receives only the teacher and
+                # their selected child's video stream.
                 return
         if kind == "leave":
             info = ROOMS.get(self.group, {}).pop(self.channel_name, None)
