@@ -336,6 +336,23 @@ def link_admission_teacher(adm, teacher):
         adm.save(update_fields=["teacher"])
 
 
+def teacher_has_overlap(teacher, start, dur_min, exclude_lesson_id=None):
+    """Return true when this teacher already has a lesson overlapping the interval."""
+    if not teacher or not start:
+        return False
+    end = start + timedelta(minutes=dur_min or 30)
+    possible = Lesson.objects.filter(
+        teacher=teacher, starts_at__lt=end,
+        starts_at__gt=start - timedelta(minutes=180),
+        status__in=("scheduled", "live", "requested")
+    )
+    if exclude_lesson_id:
+        possible = possible.exclude(pk=exclude_lesson_id)
+    return any(row.starts_at and
+               row.starts_at + timedelta(minutes=row.duration_min or 30) > start
+               for row in possible)
+
+
 def reserve_teacher(course_name, start_ms, dur_min):
     """Least-loaded published teacher for this course (None if nobody free)."""
     start = from_ms(start_ms)
@@ -350,6 +367,8 @@ def reserve_teacher(course_name, start_ms, dur_min):
         if not prof.user:
             continue
         if wanted and wanted not in teacher_profile_courses(prof):
+            continue
+        if teacher_has_overlap(prof.user, start, dur_min):
             continue
         load = Lesson.objects.filter(
             teacher=prof.user, starts_at__lt=end,
@@ -2528,6 +2547,8 @@ class LessonViewSet(viewsets.ModelViewSet):
                 teacher, teacher_name, auto = prof.user, prof.user.name, True
         if teacher and not teacher_matches_course(teacher, course_name):
             return Response({"error": "teacher_course_mismatch"}, status=400)
+        if teacher and teacher_has_overlap(teacher, from_ms(start_ms), dur):
+            return Response({"error": "teacher_busy"}, status=400)
         try:
             seats = max(2, min(30, int(d.get("seats") or 2)))
         except (TypeError, ValueError):
@@ -2600,6 +2621,8 @@ class LessonViewSet(viewsets.ModelViewSet):
             prof = reserve_teacher(course, start_ms, dur)
             if prof:
                 teacher, auto = prof.user, True
+        elif teacher_has_overlap(teacher, from_ms(start_ms), dur):
+            return Response({"error": "teacher_busy"}, status=400)
         lesson = Lesson.objects.create(
             lesson_type="individual", course=course,
             teacher=teacher, teacher_name=teacher.name if teacher else "",
