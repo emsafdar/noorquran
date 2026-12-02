@@ -1962,7 +1962,7 @@ class QuizPortalTests(TestCase):
                                   "Tajweed Child", parent=parent)
         qaida_child = make_user("quiz-qaida-child@example.com", "student",
                                 "Qaida Child", parent=parent)
-        Admission.objects.create(
+        tajweed_admission = Admission.objects.create(
             user=tajweed_child, parent=parent, code="NQ-QZTAJ", course="Tajweed")
         wrong_admission = Admission.objects.create(
             user=qaida_child, parent=parent, code="NQ-QZQAI", course="Qaida")
@@ -1974,6 +1974,13 @@ class QuizPortalTests(TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json()["error"], "student_not_enrolled_in_quiz_course")
         self.assertFalse(Attempt.objects.filter(quiz=self.quiz).exists())
+
+        allowed = client.post("/api/quizzes/%d/submit/" % self.quiz.id, {
+            "studentId": tajweed_admission.code, "answers": [1, 0],
+        }, format="json")
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(allowed.json()["studentId"], tajweed_admission.code)
+        self.assertEqual(Attempt.objects.get().user_id, tajweed_child.id)
 
     def test_submit_updates_student_quiz_progress(self):
         adm = Admission.objects.create(
