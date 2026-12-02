@@ -1175,6 +1175,14 @@ class CashPaymentTests(TestCase):
         self.assertEqual(Invoice.objects.count(), 1)
         self.assertFalse(Invoice.objects.filter(title="Unauthorized invoice").exists())
 
+    def test_teacher_cannot_delete_invoice(self):
+        teacher = make_user("invoice-delete-teacher@example.com", "teacher", "Invoice Teacher")
+        client = APIClient()
+        client.force_authenticate(teacher)
+        response = client.delete("/api/invoices/%s/" % self.inv.ref)
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(Invoice.objects.filter(pk=self.inv.pk).exists())
+
     def test_teacher_cannot_confirm_manual_payment(self):
         teacher = make_user("cash-teacher@example.com", "teacher", "Cash Teacher")
         client = APIClient()
