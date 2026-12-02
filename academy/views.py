@@ -770,6 +770,13 @@ class ReviewViewSet(PublicReadMixin, viewsets.ModelViewSet):
     queryset = Review.objects.all().order_by("-created_at")
     serializer_class = ReviewSerializer
 
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return [AllowAny()]
+        if self.action == "submit":
+            return [IsParentOrStudent()]
+        return [IsAdmin()]
+
     def get_queryset(self):
         qs = super().get_queryset()
         if self.action in ("list", "retrieve"):
