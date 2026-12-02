@@ -81,6 +81,7 @@ No Docker, servers or containers are involved — these are managed services.
 | `BREVO_API_KEY` | Brevo API key with sending permission (password reset email) |
 | `BREVO_SENDER_EMAIL` | The single sender address you verified in Brevo |
 | `BREVO_SENDER_NAME` | Optional display name, default `Noor-E-Quran` |
+| `CRON_SECRET` | Random secret used to authenticate the automatic class start/end cron |
 
 The frontend `https://noorquran-frontend.safdar-isl08.workers.dev` is built into
 `settings.py`. On Vercel, `https://[a-z0-9-]+.safdar-isl08.workers.dev` and
