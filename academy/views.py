@@ -1222,6 +1222,9 @@ class AdmissionViewSet(viewsets.ModelViewSet):
             return [IsTeacherOrAdmin()]
         return [IsAdmin()]
 
+    def create(self, request, *args, **kwargs):
+        return Response({"error": "use_save_endpoint"}, status=405)
+
     def get_queryset(self):
         qs = super().get_queryset()
         u = self.request.user
@@ -3197,6 +3200,10 @@ class AssignmentViewSet(viewsets.ModelViewSet):
 class CertViewSet(viewsets.ModelViewSet):
     queryset = Cert.objects.all().order_by("-created_at")
     serializer_class = CertSerializer
+    http_method_names = ["get", "post", "head", "options"]
+
+    def create(self, request, *args, **kwargs):
+        return Response({"error": "use_issue_endpoint"}, status=405)
 
     def get_permissions(self):
         if self.action == "mine":
@@ -3263,6 +3270,9 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         if self.action in ("create", "save"):
             return [IsTeacherOrAdmin()]
         return [IsAuthenticated()]
+
+    def create(self, request, *args, **kwargs):
+        return Response({"error": "use_save_endpoint"}, status=405)
 
     def get_queryset(self):
         u = self.request.user
