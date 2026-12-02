@@ -263,7 +263,11 @@ def normalize_custom_slots(raw, default_duration=30):
         try:
             dur = max(15, min(180, int(item.get("durationMin") or item.get("durMin") or default_duration)))
         except (TypeError, ValueError):
-            dur = max(15, min(180, int(default_duration or 30)))
+            try:
+                fallback_duration = int(default_duration or 30)
+            except (TypeError, ValueError):
+                fallback_duration = 30
+            dur = max(15, min(180, fallback_duration))
         if not (label or start_time or weekday is not None):
             continue
         out.append({"id": "CS-%d" % (i + 1), "label": label, "weekday": weekday,
@@ -371,7 +375,10 @@ def setup_admission_package(adm, course_name, package_id=None, custom=False, cus
             ts_slots.append(value)
         if len(norm_slots) < 3 and len(ts_slots) < 3:
             return None, "custom_slots_required"
-        dur = max(15, min(180, int(duration_min or 30)))
+        try:
+            dur = max(15, min(180, int(duration_min or 30)))
+        except (TypeError, ValueError):
+            dur = 30
         snap_slots = norm_slots if norm_slots else [{"label": "Preferred slot %d" % (i + 1), "startTs": ts, "durationMin": dur} for i, ts in enumerate(ts_slots)]
         snap = {
             "id": "custom", "name": "Custom package", "price": 0,
@@ -568,6 +575,8 @@ class FamilySignupView(APIView):
             if any(not isinstance(kid, dict) or not str(kid.get("name") or "").strip()
                    for kid in kids):
                 return Response({"error": "child_name_required"}, status=400)
+            if any(kid.get("password") and len(str(kid.get("password"))) < 4 for kid in kids):
+                return Response({"error": "weak_child_password"}, status=400)
             for kid in kids:
                 course = (kid.get("course") or "")[:60] or "Noorani Qaida"
                 args = self._pkg_args(kid)
@@ -637,7 +646,7 @@ class FamilySignupView(APIView):
                          "students": [out]})
 
     def _make_child(self, parent, kid, password):
-        name = (kid.get("name") or "").strip()
+        name = (kid.get("name") or "").strip()[:80]
         if not name:
             return {"error": "child name required"}
         email = ("%s+%s@child.local" % (parent.email.split("@")[0],
