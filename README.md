@@ -267,7 +267,7 @@ Base URL: `/api/`. Login returns a token — send it as
 | faqs/slots/steps/news (full lists)/pages | /api/faqs/, /api/slots/, /api/steps/, /api/news/ (`f-`/`s-`/`h-`/`n-` ids), PUT /api/pages/:slug/ |
 | myRegs/listRegs (`{regs,total}`) | GET /api/admissions/mine/ (`?phone=` logged-out), GET /api/admissions/?limit= |
 | saveReg/deleteReg/updateProgress/getProgress | POST /api/admissions/save/ (`{ok,id}`), DELETE /api/admissions/remove/?code=, POST /api/admissions/update_progress/, GET /api/admissions/progress_value/?studentId= |
-| bookTrial/listBookings/decideBooking | POST /api/bookings/ (public lead → `{ok,id}`), GET /api/bookings/ (`{ok,total,bookings}`), POST /api/bookings/:ref/decide/ (admin must supply an existing `studentId`; the trial lesson is linked to that admission so the family can join after login) |
+| bookTrial/listBookings/decideBooking | POST /api/bookings/ (public lead → `{ok,id}`), GET /api/bookings/ (`{ok,total,bookings}`), POST /api/bookings/:ref/decide/ (admin supplies a matching `studentId`; the admin UI can create a login-ready admission first, reusing an existing parent login or creating a parent/student login with a temporary password) |
 | fileRequest/listRequests/decideRequest | POST /api/requests/, GET /api/requests/, POST /api/requests/:id/decide/ |
 | availability: create/list/interest/confirm_slot/assign/cancel | /api/class_requests/ (`CR-` ids); POST `/:id/interest/`, `/:id/confirm_slot/`, `/:id/assign/`, `/:id/cancel/` — candidate teachers stay admin-only |
 | scheduleLesson/requestLesson/confirmLesson/cancelLesson/listLessons | /api/lessons/... (`L-` ids), GET /api/lessons/?from=&to=, POST /api/lessons/mark_attendance/, GET /api/lessons/live_rooms/ |
