@@ -297,6 +297,26 @@ class CertificateTests(TestCase):
         client.force_authenticate(self.parent)
         res = client.get("/api/certs/")
         self.assertIn(res.status_code, (403, 404))
+
+    def test_parent_results_include_only_linked_children(self):
+        child = make_user("result-child@example.com", "student", "Linked Child",
+                          parent=self.parent)
+        linked = Admission.objects.create(
+            user=child, parent=self.parent, code="NQ-RESULT1", course="Tajweed")
+        other_parent = make_user("other-result-parent@example.com", "parent", "Other Parent")
+        other_child = make_user("other-result-child@example.com", "student", "Other Child",
+                                parent=other_parent)
+        Cert.objects.create(user=child, student_code=linked.code,
+                            student_name=child.name, course="Tajweed")
+        Cert.objects.create(user=other_child, student_code="NQ-RESULT2",
+                            student_name=other_child.name, course="Hifz")
+        client = APIClient()
+        client.force_authenticate(self.parent)
+        response = client.get("/api/certs/mine/")
+        self.assertEqual(response.status_code, 200)
+        codes = [row["studentId"] for row in response.json()["certs"]]
+        self.assertIn("NQ-RESULT1", codes)
+        self.assertNotIn("NQ-RESULT2", codes)
     def test_teacher_can_issue_certificates_only_for_linked_students_and_courses(self):
         teacher = make_user("cert-teacher@example.com", "teacher", "Certificate Teacher")
         course = Course.objects.create(name="Tajweed")
