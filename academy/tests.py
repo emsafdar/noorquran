@@ -1162,6 +1162,20 @@ class LessonPermissionTests(TestCase):
         self.assertTrue(Notification.objects.filter(
             user=self.parent, kind="lesson", text__contains="cancelled").exists())
 
+    def test_unconfirmed_lesson_request_cannot_be_marked_live_by_attendance(self):
+        lesson = self.make_lesson(status="requested", when=timezone.now())
+        lesson.student_uid = self.parent.id
+        lesson.save(update_fields=["student_uid"])
+        self.client.force_authenticate(self.parent)
+        response = self.client.post("/api/lessons/mark_attendance/",
+                                    {"room": lesson.room}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["matched"])
+        lesson.refresh_from_db()
+        self.assertEqual(lesson.status, "requested")
+        self.adm.refresh_from_db()
+        self.assertEqual(self.adm.attendance, 0)
+
     def test_attendance_is_counted_only_once_per_lesson_and_student(self):
         lesson = self.make_lesson(when=timezone.now())
         lesson.student_uid = self.parent.id
