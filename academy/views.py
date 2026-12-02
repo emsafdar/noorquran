@@ -3354,9 +3354,10 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             # admission being submitted. Do not let a teacher reassign an
             # invoice between two of their own students, or edit a cash
             # request / paid invoice after the family has acted on it.
-            same_student = inv.student_code == code or (
-                not inv.student_code and
-                (inv.student_uid == adm.user_id or inv.student_id == adm.user_id)
+            same_student = (
+                inv.student_id == adm.user_id
+                and (not inv.student_code or inv.student_code == code)
+                and (not inv.student_uid or inv.student_uid == adm.user_id)
             )
             if not same_student:
                 return Response({"error": "invoice_student_mismatch"}, status=403)
