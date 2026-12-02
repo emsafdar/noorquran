@@ -1925,6 +1925,21 @@ class TeacherLinkedStudentScopeTests(TestCase):
         }, format="json")
         self.assertEqual(allowed_edit.status_code, 200)
 
+    def test_raw_invoice_and_certificate_create_routes_cannot_bypass_validated_actions(self):
+        before_invoices = Invoice.objects.count()
+        before_certs = Cert.objects.count()
+        invoice = self.client.post("/api/invoices/", {
+            "student_code": self.unlinked.code, "title": "Raw invoice", "amount": 10,
+        }, format="json")
+        certificate = self.client.post("/api/certs/", {
+            "user": self.other_student.id, "student_code": self.unlinked.code,
+            "student_name": self.other_student.name, "course": "Tajweed",
+        }, format="json")
+        self.assertEqual(invoice.status_code, 405)
+        self.assertEqual(certificate.status_code, 405)
+        self.assertEqual(Invoice.objects.count(), before_invoices)
+        self.assertEqual(Cert.objects.count(), before_certs)
+
     def test_linked_student_and_parent_can_submit_homework(self):
         assignment = Assignment.objects.create(
             student_code=self.linked.code, title="Read lesson")
