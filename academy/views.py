@@ -3191,7 +3191,7 @@ class QuizViewSet(viewsets.ModelViewSet):
             qs = qs.filter(active=True)
         # Parent accounts are result viewers only: expose only quizzes for
         # which one of their linked children already has a marked attempt.
-        if u.role == "parent":
+        if u.role == "parent" and self.action != "submit":
             child_codes = Admission.objects.filter(
                 Q(parent=u) | Q(user__parent=u) | Q(email=u.email)
             ).values_list("code", flat=True)
