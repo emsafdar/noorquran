@@ -610,6 +610,23 @@ class SignupPackageFlowTests(TestCase):
         self.assertEqual(adm.package_mode, "custom")
         self.assertEqual(ClassRequest.objects.get(admission=adm).slots.count(), 3)
 
+    def test_self_signup_rejects_invalid_email_and_case_variant_duplicate(self):
+        c = APIClient()
+        invalid = c.post("/api/auth/family-signup/", {
+            "kind": "self", "name": "Invalid", "email": "not-an-email",
+            "password": "secret12",
+        }, format="json")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(invalid.json()["error"], "bad_email")
+
+        make_user("CaseSensitive@example.com", "student", "Existing")
+        duplicate = c.post("/api/auth/family-signup/", {
+            "kind": "self", "name": "Duplicate", "email": "casesensitive@example.com",
+            "password": "secret12",
+        }, format="json")
+        self.assertEqual(duplicate.status_code, 400)
+        self.assertEqual(duplicate.json()["error"], "email_taken")
+
 
 class PaymentJoinGateTests(TestCase):
     def setUp(self):
