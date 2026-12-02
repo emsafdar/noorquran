@@ -1956,6 +1956,25 @@ class QuizPortalTests(TestCase):
         self.assertEqual(mine["attempts"][0]["quizId"], "Q-%d" % self.quiz.id)
         self.assertTrue(mine["attempts"][0]["ts"])
 
+    def test_parent_cannot_submit_a_quiz_for_a_child_in_another_course(self):
+        parent = make_user("quiz-parent@example.com", "parent", "Quiz Parent")
+        tajweed_child = make_user("quiz-tajweed-child@example.com", "student",
+                                  "Tajweed Child", parent=parent)
+        qaida_child = make_user("quiz-qaida-child@example.com", "student",
+                                "Qaida Child", parent=parent)
+        Admission.objects.create(
+            user=tajweed_child, parent=parent, code="NQ-QZTAJ", course="Tajweed")
+        wrong_admission = Admission.objects.create(
+            user=qaida_child, parent=parent, code="NQ-QZQAI", course="Qaida")
+        client = APIClient()
+        client.force_authenticate(parent)
+        response = client.post("/api/quizzes/%d/submit/" % self.quiz.id, {
+            "studentId": wrong_admission.code, "answers": [1, 0],
+        }, format="json")
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["error"], "student_not_enrolled_in_quiz_course")
+        self.assertFalse(Attempt.objects.filter(quiz=self.quiz).exists())
+
     def test_submit_updates_student_quiz_progress(self):
         adm = Admission.objects.create(
             user=self.student, code="NQ-QZ1", course="Tajweed", teacher="Quiz Teacher")
