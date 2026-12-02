@@ -20,7 +20,7 @@ from .models import (
     Lesson, Material, Notification, Package, PackageSlot, Payroll, Quiz, Review, TeacherInterest, TeacherProfile,
     TeacherProfileChange, SiteSettings, User,
 )
-from .access import user_can_join_lesson
+from .access import parent_observer_student_uid, user_can_join_lesson
 from .routing import websocket_urlpatterns
 from .serializers import LessonSerializer
 
@@ -1798,6 +1798,28 @@ class ClassroomWebsocketTests(TransactionTestCase):
             connected, _ = await comm.connect()
             self.assertFalse(connected)
         async_to_sync(run)()
+
+    def test_parent_observer_can_select_only_a_child_in_the_live_group(self):
+        own_child = make_user("ws-own-child@example.com", "student", "Own Child",
+                              parent=self.parent)
+        own_adm = Admission.objects.create(
+            user=own_child, parent=self.parent, code="NQ-WSOWN1")
+        other_parent = make_user("ws-other-parent@example.com", "parent", "Other Parent")
+        other_child = make_user("ws-other-child@example.com", "student", "Other Child",
+                                parent=other_parent)
+        other_adm = Admission.objects.create(
+            user=other_child, parent=other_parent, code="NQ-WSOTH1")
+        lesson = Lesson.objects.create(
+            teacher=self.teacher, teacher_name=self.teacher.name,
+            starts_at=timezone.now() + timedelta(minutes=1),
+            duration_min=30, status="live", room="class-group-observer",
+            roster=[{"studentId": own_adm.code}, {"studentId": other_adm.code}],
+        )
+        self.assertEqual(
+            parent_observer_student_uid(self.parent, lesson, own_adm.code),
+            own_child.id)
+        self.assertIsNone(
+            parent_observer_student_uid(self.parent, lesson, other_adm.code))
 
 
 class PackageLockAndFeeTests(TestCase):
