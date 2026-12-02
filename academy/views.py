@@ -2425,6 +2425,8 @@ class LessonViewSet(viewsets.ModelViewSet):
         dur = duration_from_request(d, adm)
         course = str(d.get("course") or "")[:60] or (adm.course if adm else "") or "Quran Class"
         teacher = (me if me.role == "teacher" else resolve_teacher(adm.teacher)) if adm else None
+        if teacher and not teacher_matches_course(teacher, course):
+            return Response({"error": "course_mismatch"}, status=403)
         auto = False
         if not teacher:
             prof = reserve_teacher(course, start_ms, dur)
@@ -2473,12 +2475,11 @@ class LessonViewSet(viewsets.ModelViewSet):
                     return Response({"error": "forbidden"}, status=403)
             elif lesson.teacher_name and lesson.teacher_name.casefold() != me.name.casefold():
                 return Response({"error": "forbidden"}, status=403)
-            linked_code = (lesson.admission.code if lesson.admission_id else lesson.student_code)
-            if linked_code:
-                if linked_code not in teacher_student_codes(me):
-                    return Response({"error": "forbidden_student"}, status=403)
-            elif not teacher_matches_course(me, lesson.course):
+            if not teacher_matches_course(me, lesson.course):
                 return Response({"error": "course_mismatch"}, status=403)
+            linked_code = (lesson.admission.code if lesson.admission_id else lesson.student_code)
+            if linked_code and linked_code not in teacher_student_codes(me):
+                return Response({"error": "forbidden_student"}, status=403)
             if override:
                 requested_teacher = resolve_teacher(override)
                 if not requested_teacher:
