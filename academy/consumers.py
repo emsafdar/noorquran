@@ -138,6 +138,8 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
                      "clientId": info.get("clientId"),
                      "name": info.get("name"), "role": info.get("role")},
                 )
+            if not ROOMS.get(self.group):
+                ROOMS.pop(self.group, None)
             return
         # Only a connection that has joined the room may send classroom data.
         if self.channel_name not in ROOMS.get(self.group, {}):
