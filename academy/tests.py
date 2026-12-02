@@ -1474,6 +1474,10 @@ class TeacherLinkedStudentScopeTests(TestCase):
             "studentId": self.unlinked.code, "amount": 10,
         }, format="json")
         self.assertEqual(denied.status_code, 403)
+        denied_update = self.client.post("/api/invoices/save/", {
+            "id": foreign.ref, "studentId": self.linked.code, "amount": 10,
+        }, format="json")
+        self.assertEqual(denied_update.status_code, 403)
         allowed = self.client.post("/api/invoices/save/", {
             "studentId": self.linked.code, "amount": 10,
         }, format="json")
