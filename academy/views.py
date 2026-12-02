@@ -265,6 +265,25 @@ def teacher_profile_courses(prof):
     }
 
 
+def teacher_assigned_courses(user):
+    """Course names/slugs a teacher is authorized to teach and assess."""
+    if not user or getattr(user, "role", None) != "teacher":
+        return set()
+    codes = teacher_student_codes(user)
+    names = {
+        norm_text(value) for value in
+        Admission.objects.filter(code__in=codes).values_list("course", flat=True)
+        if norm_text(value)
+    }
+    try:
+        prof = user.profile
+        if prof.active:
+            names.update(teacher_profile_courses(prof))
+    except Exception:
+        pass
+    return names
+
+
 def quiz_courses_for(user):
     """Raw course names this user may see quizzes for; None means all."""
     if user.role == "admin" or user.is_staff:
@@ -2817,6 +2836,9 @@ class QuizViewSet(viewsets.ModelViewSet):
         course = str(d.get("course") or "").strip()
         if not course:
             raise serializers.ValidationError("course_required")
+        if (self.request.user.role == "teacher" and
+                norm_text(course) not in teacher_assigned_courses(self.request.user)):
+            raise serializers.ValidationError("course_mismatch")
         qs = d.get("questions", [])
         if not isinstance(qs, list) or not (1 <= len(qs) <= 30):
             raise serializers.ValidationError("bad_questions")
@@ -2839,6 +2861,9 @@ class QuizViewSet(viewsets.ModelViewSet):
         course = str(self.request.data.get("course") or serializer.instance.course or "").strip()
         if not course:
             raise serializers.ValidationError("course_required")
+        if (self.request.user.role == "teacher" and
+                norm_text(course) not in teacher_assigned_courses(self.request.user)):
+            raise serializers.ValidationError("course_mismatch")
         # Visibility changes go through send(), which also notifies the course.
         serializer.validated_data.pop("active", None)
         serializer.save()
@@ -2847,6 +2872,9 @@ class QuizViewSet(viewsets.ModelViewSet):
     def send(self, request, pk=None):
         """Release a draft quiz to every student enrolled in its course."""
         quiz = self.get_object()
+        if (request.user.role == "teacher" and
+                norm_text(quiz.course) not in teacher_assigned_courses(request.user)):
+            return Response({"error": "course_mismatch"}, status=403)
         first_send = not quiz.active or not quiz.sent_at
         quiz.active = True
         if not quiz.sent_at:
