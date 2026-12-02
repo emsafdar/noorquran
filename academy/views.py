@@ -1279,8 +1279,9 @@ class AdmissionViewSet(viewsets.ModelViewSet):
         adm = Admission.objects.filter(code=code).select_related("user").first() if code else None
         if code and not adm:
             return Response({"error": "not_found"}, status=404)
-        teacher = resolve_teacher(d.get("teacher"))
-        if str(d.get("teacher") or "").strip() and not teacher:
+        teacher_value = d.get("teacher") if "teacher" in d else (adm.teacher if adm else "")
+        teacher = resolve_teacher(teacher_value)
+        if str(teacher_value or "").strip() and not teacher:
             return Response({"error": "bad_teacher"}, status=400)
         if teacher and not teacher_matches_course(teacher, course):
             return Response({"error": "teacher_course_mismatch"}, status=400)
