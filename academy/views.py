@@ -2637,7 +2637,7 @@ class LessonViewSet(viewsets.ModelViewSet):
             return Response({"error": "lesson_not_confirmable"}, status=400)
         if policy.lesson_access_blocked(lesson):
             return Response({"error": "account_terminated"}, status=403)
-        override = str(request.data.get("teacher") or "").strip()[:80)
+        override = str(request.data.get("teacher") or "").strip()[:80]
         teacher = None
         if me.role == "teacher":
             if lesson.teacher_id:
