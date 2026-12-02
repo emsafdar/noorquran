@@ -64,7 +64,7 @@ def student_has_unpaid_invoice(user, lesson):
     student_ids.discard(None)
 
     own_codes = set(Admission.objects.filter(
-        Q(user=user) | Q(parent=user) | Q(email=user.email)
+        Q(user=user) | Q(parent=user) | Q(user__parent=user) | Q(email=user.email)
     ).values_list("code", flat=True))
     my_codes = own_codes & codes
     my_student_ids = set(Admission.objects.filter(
