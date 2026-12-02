@@ -1621,16 +1621,21 @@ class TeacherLinkedStudentScopeTests(TestCase):
     def test_invoice_list_detail_and_creation_are_teacher_scoped(self):
         own = Invoice.objects.create(
             student=self.student, student_code=self.linked.code, title="Own fee", amount=10)
+        legacy = Invoice.objects.create(
+            student=self.student, student_uid=self.student.id, student_code="",
+            title="Legacy own fee", amount=5)
         foreign = Invoice.objects.create(
             student=self.other_student, student_code=self.unlinked.code,
             title="Other fee", amount=20)
         response = self.client.get("/api/invoices/")
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()["invoices"]), 2)
         self.assertEqual(
-            [row["studentId"] for row in response.json()["invoices"]],
-            [self.linked.code])
+            {row["studentId"] for row in response.json()["invoices"]},
+            {self.linked.code, ""})
 
         self.assertEqual(self.client.get("/api/invoices/%s/" % own.ref).status_code, 200)
+        self.assertEqual(self.client.get("/api/invoices/%s/" % legacy.ref).status_code, 200)
         self.assertEqual(self.client.get("/api/invoices/%s/" % foreign.ref).status_code, 404)
         denied = self.client.post("/api/invoices/save/", {
             "studentId": self.unlinked.code, "amount": 10,
