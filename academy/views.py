@@ -1666,7 +1666,7 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         if custom:
             custom_slots = normalize_custom_slots(raw_slots, dur)
             if len(custom_slots) < 1:
-                return Response({"error": "custom_slots_required"}, status=400)
+                return Response({"error": "custom_weekly_slot_required"}, status=400)
             custom_price = custom_package_price(dur)
             snap = {
                 "id": "custom",
