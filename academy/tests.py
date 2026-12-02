@@ -1175,6 +1175,18 @@ class CashPaymentTests(TestCase):
         self.assertEqual(Invoice.objects.count(), 1)
         self.assertFalse(Invoice.objects.filter(title="Unauthorized invoice").exists())
 
+    def test_teacher_cannot_edit_invoice_status_directly(self):
+        teacher = make_user("invoice-edit-teacher@example.com", "teacher", "Invoice Editor")
+        client = APIClient()
+        client.force_authenticate(teacher)
+        response = client.patch("/api/invoices/%s/" % self.inv.ref, {
+            "status": "paid", "amount": 1,
+        }, format="json")
+        self.assertEqual(response.status_code, 403)
+        self.inv.refresh_from_db()
+        self.assertEqual(self.inv.status, "unpaid")
+        self.assertEqual(self.inv.amount, 100)
+
     def test_teacher_cannot_delete_invoice(self):
         teacher = make_user("invoice-delete-teacher@example.com", "teacher", "Invoice Teacher")
         client = APIClient()
