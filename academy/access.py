@@ -152,7 +152,7 @@ def user_can_join_lesson(user, lesson):
 def role_for_room(user):
     """Role we put on the wire, derived from the token rather than the client."""
     if user.role == "admin" or user.is_staff:
-        return "admin"
+        return "observer"
     if user.role == "teacher":
         return "teacher"
     if user.role == "parent":
