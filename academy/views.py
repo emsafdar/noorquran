@@ -2544,6 +2544,8 @@ class LessonViewSet(viewsets.ModelViewSet):
             teacher = prof.user if prof else None
         if not teacher:
             return Response({"error": "bad_teacher"}, status=400)
+        if not teacher_matches_course(teacher, lesson.course):
+            return Response({"error": "teacher_course_mismatch"}, status=400)
         lesson.teacher = teacher
         lesson.teacher_name = teacher.name
         lesson.status = "scheduled"
