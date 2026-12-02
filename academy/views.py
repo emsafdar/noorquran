@@ -1441,7 +1441,7 @@ class AdmissionViewSet(viewsets.ModelViewSet):
             phone=phone or user.phone, email=email or user.email,
             age=str(d.get("age") or "")[:10], gender=str(d.get("gender") or "")[:16],
             course=course, package=pkg, teacher=teacher.name if teacher else "",
-            slot=str(d.get("slot") or "")[:60], paid=True)
+            slot=str(d.get("slot") or "")[:60], paid=False)
         notify_admins("admission", "New student added: %s (%s)" % (name, course))
         return Response({"ok": True, "id": adm.code})
 
