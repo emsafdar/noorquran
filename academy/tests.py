@@ -1349,6 +1349,27 @@ class QuizPortalTests(TestCase):
         self.assertFalse(created.active)
         self.assertEqual(created.sent_at, 0)
 
+        payload["title"] = "Out of scope"
+        payload["course"] = "Other Course"
+        denied = client.post("/api/quizzes/", payload, format="json")
+        self.assertEqual(denied.status_code, 400)
+        self.assertEqual(denied.json()["non_field_errors"][0], "course_mismatch")
+
+    def test_teacher_cannot_send_quiz_for_unassigned_course(self):
+        teacher = make_user("quiz-outside@example.com", "teacher", "Quiz Outside")
+        TeacherProfile.objects.create(user=teacher, active=True)
+        draft = Quiz.objects.create(
+            title="Out of scope draft", course="Other Course", by=teacher.name,
+            questions=[{"q": "One?", "choices": ["A", "B"], "answer": 0}],
+        )
+        client = APIClient()
+        client.force_authenticate(teacher)
+        response = client.post("/api/quizzes/%d/send/" % draft.id, {}, format="json")
+        self.assertEqual(response.status_code, 403)
+        draft.refresh_from_db()
+        self.assertFalse(draft.active)
+        self.assertEqual(draft.sent_at, 0)
+
     def test_teacher_send_releases_draft_quiz_and_notifies_course_students(self):
         teacher = make_user("quiz-sender@example.com", "teacher", "Quiz Sender")
         course = Course.objects.create(name="Tajweed")
