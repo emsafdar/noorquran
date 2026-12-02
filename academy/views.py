@@ -3,7 +3,7 @@ import secrets
 from datetime import datetime, timedelta, timezone as dt_timezone
 
 from django.db import transaction
-from django.db.models import F, Q
+from django.db.models import Count, F, Q, Sum
 from django.utils import timezone
 from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import action
@@ -896,6 +896,42 @@ class UserViewSet(viewsets.ModelViewSet):
         users = list(self.get_queryset().order_by("-created_at")[:500])
         return Response({"ok": True, "total": User.objects.count(),
                          "users": UserSerializer(users, many=True).data})
+
+    @action(detail=False, methods=["get"])
+    def dashboard(self, request):
+        """Untruncated admin KPIs; list endpoints intentionally return bounded pages."""
+        now = timezone.now()
+        unpaid = Invoice.objects.filter(status__in=("unpaid", "pending_cash"))
+        pending_payroll = Payroll.objects.filter(status="pending")
+        upcoming = Lesson.objects.filter(
+            status="scheduled", starts_at__gte=now,
+            starts_at__lt=now + timedelta(days=30))
+        return Response({
+            "ok": True,
+            "students": User.objects.filter(role="student", is_active=True).count(),
+            "parents": User.objects.filter(role="parent", is_active=True).count(),
+            "activeTeachers": User.objects.filter(role="teacher", is_active=True).count(),
+            "pendingTeachers": User.objects.filter(role="teacher", is_active=False).count(),
+            "profilesNeedCourses": TeacherProfile.objects.filter(
+                active=True, user__is_active=True
+            ).annotate(course_count=Count("courses", distinct=True)).filter(
+                course_count=0).count(),
+            "openRequests": AccountRequest.objects.filter(status="open").count(),
+            "openTrials": Booking.objects.filter(status="open").count(),
+            "requestedLessons": Lesson.objects.filter(status="requested").count(),
+            "upcomingLessons30d": upcoming.count(),
+            "unpaidInvoices": unpaid.count(),
+            "unpaidInvoiceAmount": unpaid.aggregate(total=Sum("amount"))["total"] or 0,
+            "pendingPayroll": pending_payroll.count(),
+            "pendingPayrollAmount": pending_payroll.aggregate(total=Sum("amount"))["total"] or 0,
+            "openComplaints": Complaint.objects.exclude(status="resolved").count(),
+            "homeworkToGrade": Assignment.objects.filter(status="submitted").count(),
+            "certificatesIssued": Cert.objects.count(),
+            "paidInvoiceAmount": Invoice.objects.filter(status="paid").aggregate(
+                total=Sum("amount"))["total"] or 0,
+            "paidPayrollAmount": Payroll.objects.filter(status="paid").aggregate(
+                total=Sum("amount"))["total"] or 0,
+        })
 
     @action(detail=False, methods=["post"])
     def create_user(self, request):
