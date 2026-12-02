@@ -233,7 +233,7 @@ class SiteSettings(models.Model):
     kpi_students = models.CharField(max_length=20, blank=True, default="")
     kpi_teachers = models.CharField(max_length=20, blank=True, default="")
     kpi_rating = models.CharField(max_length=20, blank=True, default="")
-    kpi_countries = models.CharField(max_length=20, default="15+")
+    kpi_countries = models.CharField(max_length=20, blank=True, default="")
 
     @classmethod
     def load(cls):
