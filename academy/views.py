@@ -2498,6 +2498,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         return Response({"ok": True, "lessons": LessonSerializer(lessons, many=True, context=ctx).data})
 
     @action(detail=False, methods=["post"], permission_classes=[IsTeacherOrAdmin])
+    @transaction.atomic
     def schedule(self, request):
         d = request.data
         me = request.user
@@ -2545,10 +2546,12 @@ class LessonViewSet(viewsets.ModelViewSet):
             prof = reserve_teacher(course_name, start_ms, dur)
             if prof:
                 teacher, teacher_name, auto = prof.user, prof.user.name, True
-        if teacher and not teacher_matches_course(teacher, course_name):
-            return Response({"error": "teacher_course_mismatch"}, status=400)
-        if teacher and teacher_has_overlap(teacher, from_ms(start_ms), dur):
-            return Response({"error": "teacher_busy"}, status=400)
+        if teacher:
+            teacher = User.objects.select_for_update().get(pk=teacher.pk)
+            if not teacher_matches_course(teacher, course_name):
+                return Response({"error": "teacher_course_mismatch"}, status=400)
+            if teacher_has_overlap(teacher, from_ms(start_ms), dur):
+                return Response({"error": "teacher_busy"}, status=400)
         try:
             seats = max(2, min(30, int(d.get("seats") or 2)))
         except (TypeError, ValueError):
@@ -2583,6 +2586,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         return Response({"ok": True, "lesson": LessonSerializer(lesson).data}, status=201)
 
     @action(detail=False, methods=["post"])
+    @transaction.atomic
     def request_lesson(self, request):
         d = request.data
         me = request.user
@@ -2621,8 +2625,10 @@ class LessonViewSet(viewsets.ModelViewSet):
             prof = reserve_teacher(course, start_ms, dur)
             if prof:
                 teacher, auto = prof.user, True
-        elif teacher_has_overlap(teacher, from_ms(start_ms), dur):
-            return Response({"error": "teacher_busy"}, status=400)
+        if teacher:
+            teacher = User.objects.select_for_update().get(pk=teacher.pk)
+            if teacher_has_overlap(teacher, from_ms(start_ms), dur):
+                return Response({"error": "teacher_busy"}, status=400)
         lesson = Lesson.objects.create(
             lesson_type="individual", course=course,
             teacher=teacher, teacher_name=teacher.name if teacher else "",
@@ -2651,6 +2657,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         return Response({"ok": True, "lesson": LessonSerializer(lesson).data}, status=201)
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def confirm(self, request, pk=None):
         if not (request.user.role in ("teacher", "admin") or request.user.is_staff):
             return Response({"error": "forbidden"}, status=403)
@@ -2698,6 +2705,7 @@ class LessonViewSet(viewsets.ModelViewSet):
             teacher = prof.user if prof else None
         if not teacher:
             return Response({"error": "bad_teacher"}, status=400)
+        teacher = User.objects.select_for_update().get(pk=teacher.pk)
         if not teacher_matches_course(teacher, lesson.course):
             return Response({"error": "teacher_course_mismatch"}, status=400)
         # Re-check availability at confirmation time; another booking may
