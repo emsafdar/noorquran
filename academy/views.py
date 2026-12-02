@@ -3363,7 +3363,9 @@ class AttemptViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=True, methods=["post"], permission_classes=[IsTeacherOrAdmin])
     def remark(self, request, pk=None):
-        attempt = self.get_object()
+        attempt = Attempt.objects.select_related("quiz", "user").filter(pk=pk).first()
+        if not attempt:
+            return Response({"error": "not_found"}, status=404)
         if request.user.role == "teacher" and attempt.student_code not in teacher_student_codes(request.user):
             return Response({"error": "forbidden_student"}, status=403)
         attempt.remarks = str(request.data.get("remarks") or "").strip()[:1000]
