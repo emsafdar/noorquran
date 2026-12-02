@@ -1505,6 +1505,11 @@ class TeacherLinkedStudentScopeTests(TestCase):
         self.assertEqual(len(response.json()["regs"]), 1)
         self.assertIn(response.json()["regs"][0]["id"],
                       {self.linked.code, self.linked_by_admission.code})
+        page_two = self.client.get("/api/admissions/?limit=1&offset=1")
+        self.assertEqual(page_two.status_code, 200)
+        self.assertEqual(page_two.json()["total"], 2)
+        self.assertNotEqual(
+            response.json()["regs"][0]["id"], page_two.json()["regs"][0]["id"])
 
         allowed = self.client.get("/api/admissions/%s/" % self.linked.pk)
         allowed_fk = self.client.get(
