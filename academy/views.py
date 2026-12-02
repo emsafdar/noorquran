@@ -4096,7 +4096,7 @@ class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
                 parent = admission.parent or (admission.user.parent if admission.user_id else None)
                 if parent:
                     recipient_ids.add(parent.id)
-            if (request.user.role == "admin" or request.user.is_staff) or request.user.id in recipient_ids:
+            if request.user.id in recipient_ids:
                 label = lesson.course or "Quran class"
                 child_names = ", ".join(a.user.name for a in admissions if a.user_id)
                 child_suffix = (" for " + child_names) if child_names and request.user.role != "teacher" else ""
