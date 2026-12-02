@@ -729,7 +729,7 @@ class LessonSerializer(serializers.ModelSerializer):
         model = Lesson
         fields = ["id", "lesson_type", "title", "course", "teacher_name", "room",
                   "seats", "startTs", "durMin", "status", "roster", "attended",
-                  "note", "auto", "t_in", "s_in"]
+                  "note", "progress_report", "homework_detail", "teacher_remarks", "auto", "t_in", "s_in"]
 
     def get_startTs(self, obj):
         return ms(obj.starts_at)
@@ -768,6 +768,10 @@ class LessonSerializer(serializers.ModelSerializer):
             "sIn": obj.s_in or 0,
             "attended": attended,
             "note": obj.note or "",
+            "progressReport": obj.progress_report or "",
+            "homeworkDetail": obj.homework_detail or "",
+            "teacherRemarks": obj.teacher_remarks or "",
+            "studentName": (obj.admission.user.name if obj.admission_id and obj.admission.user_id else (User.objects.filter(pk=obj.student_uid).values_list("name", flat=True).first() or "")),
             "auto": bool(obj.auto),
             "trialBooking": obj.trial_booking or "",
             "source": obj.source or "",
@@ -812,7 +816,7 @@ class QuizPublicSerializer(serializers.ModelSerializer):
 class AttemptSerializer(serializers.ModelSerializer):
     class Meta:
         model = Attempt
-        fields = ["id", "quiz", "student_code", "score", "total", "created_at"]
+        fields = ["id", "quiz", "student_code", "score", "total", "remarks", "created_at"]
 
     def to_representation(self, obj):
         student_name = obj.user.name
@@ -831,6 +835,7 @@ class AttemptSerializer(serializers.ModelSerializer):
             "by": "u-%d" % obj.user_id,
             "score": obj.score,
             "total": obj.total,
+            "remarks": obj.remarks or "",
             "ts": ms(obj.created_at),
             "quizTs": ms(obj.quiz.created_at) if obj.quiz_id else 0,
         }
@@ -855,6 +860,7 @@ class AssignmentSerializer(serializers.ModelSerializer):
             "feedback": obj.feedback or "",
             "by": obj.by or "",
             "updatedAt": ms(obj.created_at),
+            "studentName": (Admission.objects.filter(code=obj.student_code).select_related("user").values_list("user__name", flat=True).first() or obj.student_code),
         }
 
 
