@@ -2410,7 +2410,7 @@ class LessonViewSet(viewsets.ModelViewSet):
             return Response({"error": "bad_time"}, status=400)
         dur = duration_from_request(d, adm)
         course = str(d.get("course") or "")[:60] or (adm.course if adm else "") or "Quran Class"
-        teacher = resolve_teacher(adm.teacher) if adm else None
+        teacher = (me if me.role == "teacher" else resolve_teacher(adm.teacher)) if adm else None
         auto = False
         if not teacher:
             prof = reserve_teacher(course, start_ms, dur)
