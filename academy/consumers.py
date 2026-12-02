@@ -225,8 +225,18 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
                                   "role": event.get("role")})
         else:
             if ev == "sync" and self.user.role == "parent":
-                sender_info = ROOMS.get(self.group, {}).get(event.get("sender"))
-                if sender_info and sender_info.get("accountRole") != "teacher":
+                members = ROOMS.get(self.group, {})
+                sender_info = members.get(event.get("sender"))
+                observer_info = members.get(self.channel_name, {})
+                selected_uid = observer_info.get("selectedStudentUid")
+                sender_is_teacher = bool(sender_info and sender_info.get("accountRole") == "teacher")
+                sender_is_selected_child = bool(
+                    sender_info and sender_info.get("accountRole") == "student"
+                    and selected_uid and str(sender_info.get("userId")) == str(selected_uid)
+                )
+                # Parents see the teacher's pointer and only the child they selected
+                # in a group lesson, never another student's reading position.
+                if not (sender_is_teacher or sender_is_selected_child):
                     return
             msg = {"kind": ev}
             msg.update(event.get("data") or {})
