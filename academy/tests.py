@@ -1661,6 +1661,14 @@ class InboxRecipientScopeTests(TestCase):
         }, format="json")
         self.assertEqual(denied_teacher.status_code, 400)
 
+    def test_message_history_does_not_disclose_unrelated_user_identity(self):
+        denied = self.teacher_client.get(
+            "/api/messages/history/?withUid=u-%d" % self.other_parent.id)
+        self.assertEqual(denied.status_code, 403)
+        allowed = self.teacher_client.get(
+            "/api/messages/history/?withUid=u-%d" % self.parent.id)
+        self.assertEqual(allowed.status_code, 200)
+
     def test_parent_can_message_teachers_and_admin_but_not_unrelated_parent(self):
         allowed = self.parent_client.post("/api/messages/", {
             "to": "u-%d" % self.teacher.id, "text": "Please contact me",
