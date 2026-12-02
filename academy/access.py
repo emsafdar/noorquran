@@ -25,7 +25,7 @@ def lesson_for_room(room):
     wanted = norm_room(room)
     now = timezone.now()
     for lesson in Lesson.objects.filter(
-        status__in=("scheduled", "requested", "live")
+        status__in=("scheduled", "live")
     ).order_by("-starts_at")[:300]:
         if not lesson.starts_at:
             continue
