@@ -3089,7 +3089,7 @@ class LessonViewSet(viewsets.ModelViewSet):
                 status__in=("unpaid", "pending_cash")).filter(unpaid_scope)
             if unpaid_q.exists():
                 return Response({"error": "payment_required"}, status=402)
-        if matched.status in ("scheduled", "requested") and now >= matched.starts_at - timedelta(minutes=30):
+        if matched.status in ("scheduled", "requested") and now >= matched.starts_at:
             matched.status = "live"
         # A teacher may host only one live room at a time, including when
         # two separately scheduled classes happen to overlap.
@@ -4097,7 +4097,10 @@ class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
                     recipient_ids.add(parent.id)
             if (request.user.role == "admin" or request.user.is_staff) or request.user.id in recipient_ids:
                 label = lesson.course or "Quran class"
-                reminder = "Class in 5 minutes: %s with %s." % (label, lesson.teacher_name or "your teacher")
+                child_names = ", ".join(a.user.name for a in admissions if a.user_id)
+                child_suffix = (" for " + child_names) if child_names and request.user.role != "teacher" else ""
+                reminder = "Class in 5 minutes: %s with %s%s. Open Classroom to join or observe." % (
+                    label, lesson.teacher_name or "your teacher", child_suffix)
                 if not Notification.objects.filter(
                     user=request.user, kind="class_reminder", text=reminder
                 ).exists():
