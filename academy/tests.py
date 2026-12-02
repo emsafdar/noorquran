@@ -3217,6 +3217,7 @@ class ParentHomeworkAndLessonReportTests(TestCase):
         self.assertEqual(self.lesson.progress_report, "Read Al-Fatiha with correct makharij.")
         assignment = Assignment.objects.get(student_code=self.admission.code)
         self.assertEqual(assignment.desc, "Revise Al-Fatiha five times.")
+        self.assertEqual(assignment.feedback, "Good effort.")
         listing = self.parent_client.get("/api/assignments/").json()["assignments"]
         self.assertEqual(listing[0]["studentName"], "Child")
         self.assertEqual(listing[0]["desc"], "Revise Al-Fatiha five times.")
