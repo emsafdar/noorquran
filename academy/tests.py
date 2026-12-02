@@ -2288,3 +2288,11 @@ class PublicContentVisibilityTests(TestCase):
         self.assertEqual([row["text"] for row in data["steps"]], ["Visible step"])
         self.assertEqual([row["title"] for row in data["news"]], ["Visible news"])
 
+        public_faqs = APIClient().get("/api/faqs/").json()
+        self.assertEqual([row["q"] for row in public_faqs], ["Visible question"])
+        admin = make_user("content-admin@example.com", "admin", "Content Admin", is_staff=True)
+        admin_client = APIClient()
+        admin_client.force_authenticate(admin)
+        admin_faqs = admin_client.get("/api/faqs/").json()
+        self.assertEqual(len(admin_faqs), 2)
+
