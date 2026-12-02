@@ -194,6 +194,12 @@ def teacher_student_codes(user):
         taught_lessons.exclude(admission__isnull=True)
         .values_list("admission__code", flat=True)
     )
+    # Group-class students may exist only in the JSON roster, with no
+    # student_code/admission FK on the lesson itself.
+    for lesson in taught_lessons.only("roster"):
+        for entry in (lesson.roster or []):
+            if isinstance(entry, dict) and entry.get("studentId"):
+                codes.add(str(entry["studentId"]))
     return codes
 
 
