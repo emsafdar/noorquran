@@ -877,8 +877,11 @@ class LessonPermissionTests(TestCase):
         self.teacher = make_user("teacher@example.com", "teacher", "Teacher One")
         self.other = make_user("other@example.com", "teacher", "Teacher Two")
         self.parent = make_user("parent@example.com", "parent", "Parent")
+        self.course = Course.objects.create(name="Noorani Qaida")
+        self.teacher_profile = TeacherProfile.objects.create(user=self.teacher, active=True)
+        self.teacher_profile.courses.add(self.course)
         self.adm = Admission.objects.create(user=self.parent, code="NQ-TEST01",
-                                            email=self.parent.email)
+                                            email=self.parent.email, course=self.course.name)
         self.client = APIClient()
 
     def make_lesson(self, status="scheduled", when=None, teacher=None):
