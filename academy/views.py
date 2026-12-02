@@ -1372,7 +1372,7 @@ class BookingViewSet(viewsets.ModelViewSet):
                 return Response({"error": "bad_teacher"}, status=400)
             teacher_name = teacher.name
         else:
-            prof = reserve_teacher(b.course or "Noorani Qaida", start_ms, dur)
+            prof = reserve_teacher(b.course or adm.course or "Noorani Qaida", start_ms, dur)
             if prof:
                 teacher, teacher_name = prof.user, prof.user.name
         lesson = Lesson.objects.create(
