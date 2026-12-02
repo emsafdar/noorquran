@@ -47,9 +47,13 @@ def lesson_for_room(room):
 
 def student_has_unpaid_invoice(user, lesson):
     codes = {lesson.student_code} if lesson.student_code else set()
+    if lesson.admission_id:
+        codes.add(lesson.admission.code)
     codes.update(str(s.get("studentId") or "") for s in (lesson.roster or []) if isinstance(s, dict))
     codes.discard("")
     student_ids = {lesson.student_uid} if lesson.student_uid else set()
+    if lesson.admission_id and lesson.admission.user_id:
+        student_ids.add(lesson.admission.user_id)
     for s in (lesson.roster or []):
         if isinstance(s, dict):
             uid = str(s.get("studentUid") or "")
@@ -94,6 +98,10 @@ def user_can_join_lesson(user, lesson):
         Q(user=user) | Q(parent=user) | Q(email=user.email)
     ).values_list("code", flat=True))
     if lesson.student_uid == user.id:
+        allowed = True
+    elif lesson.admission_id and (
+            lesson.admission.user_id == user.id or lesson.admission.parent_id == user.id or
+            lesson.admission.code in codes):
         allowed = True
     elif lesson.student_code and lesson.student_code in codes:
         allowed = True
