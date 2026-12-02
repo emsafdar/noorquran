@@ -2439,7 +2439,7 @@ class LessonViewSet(viewsets.ModelViewSet):
     serializer_class = LessonSerializer
 
     def get_permissions(self):
-        if self.action in ("create", "update", "partial_update", "destroy"):
+        if self.action in ("create", "update", "partial_update", "destroy", "end"):
             return [IsTeacherOrAdmin()]
         return [IsAuthenticated()]
 
@@ -2884,6 +2884,8 @@ class LessonViewSet(viewsets.ModelViewSet):
             "teacher", "admission", "admission__user", "admission__parent"
         ).get(pk=lesson_obj.pk)
         me = request.user
+        if not (me.role in ("teacher", "admin") or me.is_staff):
+            return Response({"error": "forbidden"}, status=403)
         if me.role == "teacher" and not (lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)}):
             return Response({"error": "forbidden"}, status=403)
         if lesson.status != "live":
