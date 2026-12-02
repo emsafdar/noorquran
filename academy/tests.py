@@ -2070,7 +2070,7 @@ class QuizPortalTests(TestCase):
             "studentId": wrong_admission.code, "answers": [1, 0],
         }, format="json")
         self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.json()["error"], "student_not_enrolled_in_quiz_course")
+        self.assertEqual(response.json()["error"], "parents_cannot_attempt_quizzes")
         self.assertFalse(Attempt.objects.filter(quiz=self.quiz).exists())
 
         allowed = client.post("/api/quizzes/%d/submit/" % self.quiz.id, {
@@ -3130,3 +3130,86 @@ class ProductionLearningJourneyTests(TestCase):
         self.assertEqual(progress.json()["progress"]["sabaq"], "Surah Al-Fatiha")
         self.assertEqual(progress.json()["progress"]["attendance"], 1)
         self.assertEqual(progress.json()["progress"]["note"], "Good progress")
+
+
+class ParentHomeworkAndLessonReportTests(TestCase):
+    def setUp(self):
+        self.parent = make_user("report-parent@example.com", "parent", "Parent")
+        self.child = make_user("report-child@example.com", "student", "Child", parent=self.parent)
+        self.teacher = make_user("report-teacher@example.com", "teacher", "Teacher")
+        self.admission = Admission.objects.create(
+            user=self.child, parent=self.parent, code="NQ-RPT001",
+            email=self.parent.email, course="Noorani Qaida",
+        )
+        self.lesson = Lesson.objects.create(
+            course="Noorani Qaida", teacher=self.teacher, teacher_name=self.teacher.name,
+            student_code=self.admission.code, student_uid=self.child.id,
+            starts_at=timezone.now(), duration_min=30, status="live",
+            room="class-report-001",
+        )
+        self.teacher_client = APIClient()
+        self.teacher_client.force_authenticate(self.teacher)
+        self.parent_client = APIClient()
+        self.parent_client.force_authenticate(self.parent)
+
+    def test_teacher_cannot_end_class_without_report_and_homework(self):
+        response = self.teacher_client.post(
+            "/api/lessons/%d/end/" % self.lesson.id,
+            {"progressReport": "Completed today's lesson."}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "homework_required")
+        self.lesson.refresh_from_db()
+        self.assertEqual(self.lesson.status, "live")
+
+    def test_teacher_report_and_homework_are_saved_before_class_ends(self):
+        response = self.teacher_client.post(
+            "/api/lessons/%d/end/" % self.lesson.id,
+            {"progressReport": "Read Al-Fatiha with correct makharij.",
+             "homeworkDetail": "Revise Al-Fatiha five times.",
+             "teacherRemarks": "Good effort."}, format="json")
+        self.assertEqual(response.status_code, 200, response.json())
+        self.lesson.refresh_from_db()
+        self.assertEqual(self.lesson.status, "ended")
+        self.assertEqual(self.lesson.progress_report, "Read Al-Fatiha with correct makharij.")
+        assignment = Assignment.objects.get(student_code=self.admission.code)
+        self.assertEqual(assignment.desc, "Revise Al-Fatiha five times.")
+        listing = self.parent_client.get("/api/assignments/").json()["assignments"]
+        self.assertEqual(listing[0]["studentName"], "Child")
+        self.assertEqual(listing[0]["desc"], "Revise Al-Fatiha five times.")
+        denied = self.parent_client.post(
+            "/api/assignments/%d/submit/" % assignment.id,
+            {"work": "I completed it."}, format="json")
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json()["error"], "parents_cannot_submit_homework")
+
+
+class ParentQuizResultRemarkTests(TestCase):
+    def test_parent_sees_child_marks_and_teacher_remarks_but_cannot_attempt(self):
+        parent = make_user("remark-parent@example.com", "parent", "Parent")
+        child = make_user("remark-child@example.com", "student", "Child", parent=parent)
+        admin = make_user("remark-admin@example.com", "admin", "Admin", is_staff=True)
+        Admission.objects.create(user=child, parent=parent, code="NQ-RMK001",
+                                 email=parent.email, course="Tajweed")
+        quiz = Quiz.objects.create(title="Tajweed Quiz", course="Tajweed", active=True,
+                                   questions=[{"q": "Q?", "choices": ["A", "B"], "answer": 1}])
+        attempt = Attempt.objects.create(quiz=quiz, user=child, student_code="NQ-RMK001",
+                                         score=1, total=1)
+        admin_client = APIClient()
+        admin_client.force_authenticate(admin)
+        remark = admin_client.post("/api/attempts/%d/remark/" % attempt.id,
+                                   {"remarks": "Excellent recitation."}, format="json")
+        self.assertEqual(remark.status_code, 200, remark.json())
+
+        parent_client = APIClient()
+        parent_client.force_authenticate(parent)
+        quizzes = parent_client.get("/api/quizzes/").json()["quizzes"]
+        attempts = parent_client.get("/api/attempts/").json()["attempts"]
+        self.assertEqual([q["title"] for q in quizzes], ["Tajweed Quiz"])
+        self.assertEqual(attempts[0]["studentName"], "Child")
+        self.assertEqual(attempts[0]["score"], 1)
+        self.assertEqual(attempts[0]["total"], 1)
+        self.assertEqual(attempts[0]["remarks"], "Excellent recitation.")
+        denied = parent_client.post("/api/quizzes/%d/submit/" % quiz.id,
+                                    {"studentId": "NQ-RMK001", "answers": [1]}, format="json")
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json()["error"], "parents_cannot_attempt_quizzes")
