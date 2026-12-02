@@ -16,7 +16,7 @@ from rest_framework.test import APIClient
 
 from .models import (
     AccountRequest, Admission, Attempt, Booking, Cert, ClassRequest, ClassSlot, Course, Invoice,
-    Lesson, Material, Notification, Package, PackageSlot, Quiz, TeacherInterest, TeacherProfile,
+    Lesson, Material, Notification, Package, PackageSlot, Quiz, Review, TeacherInterest, TeacherProfile,
     TeacherProfileChange, User,
 )
 from .access import user_can_join_lesson
