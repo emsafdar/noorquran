@@ -1264,31 +1264,82 @@ class AdmissionViewSet(viewsets.ModelViewSet):
         if adm:
             u = adm.user
             u.name = name
-            if d.get("email"):
-                u.email = str(d["email"])[:80]
+            email_value = str(d.get("email") or "").strip().lower()[:80]
+            if email_value:
+                parent_email = (adm.parent.email or "").strip().lower() if adm.parent_id else ""
+                if email_value != parent_email:
+                    if User.objects.filter(email__iexact=email_value).exclude(pk=u.pk).exists():
+                        return Response({"error": "email_taken"}, status=400)
+                    u.email = email_value
             u.save()
             for f in ("parent_name", "phone", "email", "age", "gender", "course", "slot"):
                 key = {"parent_name": "parentName"}.get(f, f)
                 if key in d:
-                    setattr(adm, f, str(d[key])[:200])
+                    if f == "email":
+                        adm.email = email_value
+                    else:
+                        setattr(adm, f, str(d[key])[:200])
             if "teacher" in d:
                 adm.teacher = teacher.name if teacher else ""
             if "package" in d or "packageId" in d:
                 adm.package = pkg
             adm.save()
             return Response({"ok": True, "id": adm.code})
-        email = str(d.get("email") or "")[:80].lower() or None
-        user = None
-        if email:
-            user = User.objects.filter(email=email).first()
-        if not user:
-            email = email or ("%s+%s@child.local" % ("admin", secrets.token_hex(3)))
-            user = User.objects.create_user(email=email, password=secrets.token_hex(4),
-                                             name=name, phone=str(d.get("phone") or "")[:30],
-                                             role="student")
+
+        email = str(d.get("email") or "").strip().lower()[:80] or None
+        password = str(d.get("password") or "")
+        parent_name = str(d.get("parentName") or "")[:80]
+        phone = str(d.get("phone") or "")[:30]
+        parent = None
+        existing_user = User.objects.filter(email__iexact=email).first() if email else None
+
+        if existing_user:
+            if existing_user.role == "parent":
+                parent = existing_user
+                child_email = "%s+%s@child.local" % (
+                    parent.email.split("@")[0], secrets.token_hex(3))
+                user = User.objects.create_user(
+                    email=child_email, password=secrets.token_urlsafe(18),
+                    name=name, phone=phone or parent.phone, role="student", parent=parent)
+                parent_name = parent.name
+                phone = phone or parent.phone
+                email = parent.email
+            elif existing_user.role == "student":
+                user = existing_user
+                parent = user.parent
+                if parent:
+                    parent_name = parent.name
+                    phone = phone or parent.phone
+                    email = parent.email
+            else:
+                return Response({"error": "bad_account_role"}, status=400)
+        elif email:
+            if len(password) < 6:
+                return Response({"error": "password_required"}, status=400)
+            if parent_name:
+                parent = User.objects.create_user(
+                    email=email, password=password, name=parent_name,
+                    phone=phone, role="parent")
+                child_email = "%s+%s@child.local" % (
+                    parent.email.split("@")[0], secrets.token_hex(3))
+                user = User.objects.create_user(
+                    email=child_email, password=secrets.token_urlsafe(18),
+                    name=name, phone=phone, role="student", parent=parent)
+                email = parent.email
+            else:
+                user = User.objects.create_user(
+                    email=email, password=password, name=name,
+                    phone=phone, role="student")
+        else:
+            # Legacy admin-only entry without a login email remains supported.
+            email = "%s+%s@child.local" % ("admin", secrets.token_hex(3))
+            user = User.objects.create_user(
+                email=email, password=secrets.token_urlsafe(18), name=name,
+                phone=phone, role="student")
+
         adm = Admission.objects.create(
-            user=user, parent_name=str(d.get("parentName") or "")[:80],
-            phone=str(d.get("phone") or "")[:30], email=email,
+            user=user, parent=parent, parent_name=parent_name or (parent.name if parent else ""),
+            phone=phone or user.phone, email=email or user.email,
             age=str(d.get("age") or "")[:10], gender=str(d.get("gender") or "")[:16],
             course=course, package=pkg, teacher=teacher.name if teacher else "",
             slot=str(d.get("slot") or "")[:60], paid=True)
