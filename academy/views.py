@@ -607,7 +607,7 @@ class ContentView(APIView):
             "students": s.kpi_students or str(regs),
             "teachers": s.kpi_teachers or str(staff),
             "rating": s.kpi_rating or (str(rating) if rating else "4.9"),
-            "countries": s.kpi_countries or "15+",
+            "countries": s.kpi_countries or "",
         }
         return Response({
             "ok": True,
