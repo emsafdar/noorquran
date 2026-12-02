@@ -822,6 +822,37 @@ class ClassRequestFlowTests(TestCase):
         lesson = Lesson.objects.get(pk=res.json()["lesson"]["id"].split("-")[1])
         self.assertEqual(lesson.teacher_id, self.other.id)
 
+    def test_string_false_does_not_force_assignment_over_teacher_conflict(self):
+        cr_id = self.make_request().json()["request"]["id"].split("-")[1]
+        slot = ClassSlot.objects.filter(request_id=cr_id).order_by("rank").first()
+        Lesson.objects.create(
+            lesson_type="individual", course=self.course.name, teacher=self.teacher,
+            teacher_name=self.teacher.name, student_code=self.adm.code,
+            student_uid=self.student.id, admission=self.adm,
+            starts_at=timezone.now() + timedelta(days=1, hours=1),
+            duration_min=30, status="scheduled",
+        )
+        res = self.admin_client.post("/api/class_requests/%s/assign/" % cr_id, {
+            "teacher": self.teacher.name, "slotId": slot.pk, "force": "false",
+        }, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.json()["error"], "teacher_busy")
+        self.assertFalse(ClassRequest.objects.get(pk=cr_id).lesson_id)
+
+    def test_admin_cannot_create_assignment_with_past_start_timestamp(self):
+        cr = ClassRequest.objects.create(
+            student=self.student, admission=self.adm, course=self.course.name,
+            duration_min=30, package_mode="custom", status="open",
+        )
+        past = int((timezone.now() - timedelta(days=1)).timestamp() * 1000)
+        res = self.admin_client.post("/api/class_requests/%s/assign/" % cr.pk, {
+            "teacher": self.teacher.name, "startTs": past,
+        }, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.json()["error"], "bad_time")
+        self.assertEqual(cr.slots.count(), 0)
+        self.assertFalse(Lesson.objects.filter(series_key="CR-%d" % cr.pk).exists())
+
     def test_two_or_three_slots_are_required(self):
         res = self.parent_client.post("/api/class_requests/", {
             "studentId": self.adm.code, "package": self.pkg.slug,
