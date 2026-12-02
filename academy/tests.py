@@ -381,6 +381,19 @@ class StudentOnboardingTests(TestCase):
         self.assertEqual(lesson.status, "scheduled")
 
 
+    def test_teacher_cannot_request_class_for_course_outside_profile(self):
+        self.adm.teacher = self.teacher.name
+        self.adm.save(update_fields=["teacher"])
+        teacher_client = APIClient()
+        teacher_client.force_authenticate(self.teacher)
+        res = teacher_client.post("/api/lessons/request_lesson/", {
+            "studentId": self.adm.code, "course": "Other Course",
+            "startTs": self.start, "durMin": 30,
+        }, format="json")
+        self.assertEqual(res.status_code, 403)
+        self.assertEqual(res.json()["error"], "course_mismatch")
+        self.assertFalse(Lesson.objects.filter(student_code=self.adm.code).exists())
+
     def test_teacher_request_lesson_uses_student_identity_and_notifies_family(self):
         self.adm.teacher = self.teacher.name
         self.adm.save(update_fields=["teacher"])
