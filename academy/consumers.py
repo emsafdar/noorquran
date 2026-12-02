@@ -213,6 +213,12 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
                          "data": data, "sender": self.channel_name}
         )
 
+    async def class_ended(self, event):
+        """Scheduled end closes every connected participant, without a teacher click."""
+        await self.send_json({"kind": "class_ended",
+                              "lessonId": event.get("lessonId")})
+        await self.close()
+
     async def room_event(self, event):
         if event.get("sender") == self.channel_name:
             return
