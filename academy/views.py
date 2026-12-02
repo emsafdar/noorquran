@@ -2279,6 +2279,8 @@ class LessonViewSet(viewsets.ModelViewSet):
     def schedule(self, request):
         d = request.data
         me = request.user
+        if not (me.role in ("teacher", "admin") or me.is_staff):
+            return Response({"error": "forbidden"}, status=403)
         teacher_name = str(d.get("teacher") or "").strip()[:80]
         teacher = None
         if teacher_name:
