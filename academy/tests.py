@@ -2579,7 +2579,8 @@ class TeacherLinkedStudentScopeTests(TestCase):
         parent_response = parent_client.post(
             "/api/assignments/%d/submit/" % assignment.pk,
             {"work": "Parent submitted"}, format="json")
-        self.assertEqual(parent_response.status_code, 200)
+        self.assertEqual(parent_response.status_code, 403)
+        self.assertEqual(parent_response.json()["error"], "parents_cannot_submit_homework")
 
     def test_invoice_list_detail_and_creation_are_teacher_scoped(self):
         own = Invoice.objects.create(
