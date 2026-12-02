@@ -1086,7 +1086,7 @@ class TeacherProfileViewSet(viewsets.ModelViewSet):
         qs = super().get_queryset()
         u = self.request.user
         if not (u.is_authenticated and (u.role == "admin" or u.is_staff)):
-            qs = qs.filter(active=True)
+            qs = qs.filter(active=True, courses__isnull=False).distinct()
         return qs
 
     def get_permissions(self):
