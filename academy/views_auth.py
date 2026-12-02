@@ -575,8 +575,20 @@ class FamilySignupView(APIView):
             if any(not isinstance(kid, dict) or not str(kid.get("name") or "").strip()
                    for kid in kids):
                 return Response({"error": "child_name_required"}, status=400)
-            if any(kid.get("password") and len(str(kid.get("password"))) < 4 for kid in kids):
-                return Response({"error": "weak_child_password"}, status=400)
+            child_emails = set()
+            for kid in kids:
+                child_email = str(kid.get("email") or "").strip().lower()
+                if not child_email:
+                    return Response({"error": "child_email_required"}, status=400)
+                try:
+                    validate_email(child_email)
+                except ValidationError:
+                    return Response({"error": "bad_email"}, status=400)
+                if child_email == pemail or child_email in child_emails or User.objects.filter(email__iexact=child_email).exists():
+                    return Response({"error": "email_taken"}, status=400)
+                child_emails.add(child_email)
+                if len(str(kid.get("password") or "")) < 6:
+                    return Response({"error": "weak_child_password"}, status=400)
             for kid in kids:
                 course = (kid.get("course") or "")[:60] or "Noorani Qaida"
                 args = self._pkg_args(kid)
@@ -649,10 +661,20 @@ class FamilySignupView(APIView):
         name = (kid.get("name") or "").strip()[:80]
         if not name:
             return {"error": "child name required"}
-        email = ("%s+%s@child.local" % (parent.email.split("@")[0],
-                 secrets.token_hex(3))).lower()
+        email = str(kid.get("email") or "").strip().lower()
+        if not email:
+            return {"error": "child_email_required", "name": name}
+        try:
+            validate_email(email)
+        except ValidationError:
+            return {"error": "bad_email", "name": name}
+        if User.objects.filter(email__iexact=email).exists():
+            return {"error": "email_taken", "name": name}
+        child_password = str(kid.get("password") or "")
+        if len(child_password) < 6:
+            return {"error": "weak_child_password", "name": name}
         user = User.objects.create_user(
-            email=email, password=kid.get("password") or password,
+            email=email, password=child_password,
             name=name, role="student", parent=parent)
         course = (kid.get("course") or "")[:60] or "Noorani Qaida"
         adm = Admission.objects.create(
@@ -687,9 +709,18 @@ class AddChildView(APIView):
             return Response({"error": "forbidden"}, status=403)
         name = (request.data.get("name") or "").strip()[:80]
         password = request.data.get("password") or ""
+        email = (request.data.get("email") or "").strip().lower()
         if not name:
             return Response({"error": "missing_child"}, status=400)
-        if len(password) < 4:
+        if not email:
+            return Response({"error": "child_email_required"}, status=400)
+        try:
+            validate_email(email)
+        except ValidationError:
+            return Response({"error": "bad_email"}, status=400)
+        if User.objects.filter(email__iexact=email).exists():
+            return Response({"error": "email_taken"}, status=400)
+        if len(password) < 6:
             return Response({"error": "weak_child_password"}, status=400)
         course = (request.data.get("course") or "")[:60] or "Noorani Qaida"
         custom = bool(request.data.get("customPackage") or request.data.get("packageMode") == "custom")
@@ -700,8 +731,6 @@ class AddChildView(APIView):
             return Response({"error": "custom_slots_required"}, status=400)
         if package_id and not custom and not resolve_package(package_id, course):
             return Response({"error": "bad_package"}, status=400)
-        email = ("%s+%s@child.local" % (request.user.email.split("@")[0],
-                                        secrets.token_hex(3))).lower()
         user = User.objects.create_user(
             email=email, password=password, name=name,
             role="student", parent=request.user)
