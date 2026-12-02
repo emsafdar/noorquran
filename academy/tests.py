@@ -986,6 +986,35 @@ class LessonPermissionTests(TestCase):
         self.assertEqual(self.client.post("/api/lessons/%d/cancel/" % own.pk).status_code, 403)
 
 
+    def test_group_payment_gate_ignores_unrelated_classmates_unpaid_invoices(self):
+        own_child = make_user(
+            "group-own-child@example.com", "student", "Own Child", parent=self.parent)
+        other_parent = make_user("group-other-parent@example.com", "parent", "Other Parent")
+        other_child = make_user(
+            "group-other-child@example.com", "student", "Other Child", parent=other_parent)
+        own_adm = Admission.objects.create(
+            user=own_child, parent=self.parent, code="NQ-GPAY1",
+            course=self.course.name)
+        other_adm = Admission.objects.create(
+            user=other_child, parent=other_parent, code="NQ-GPAY2",
+            course=self.course.name)
+        lesson = Lesson.objects.create(
+            lesson_type="group", teacher=self.teacher, teacher_name=self.teacher.name,
+            course=self.course.name, roster=[
+                {"studentId": own_adm.code, "studentUid": "u-%d" % own_child.id},
+                {"studentId": other_adm.code, "studentUid": "u-%d" % other_child.id},
+            ], starts_at=timezone.now(), duration_min=30,
+            status="scheduled", room="class-group-payment")
+        Invoice.objects.create(
+            student=other_child, student_code=other_adm.code,
+            title="Other student's fee", amount=20, status="unpaid")
+        self.assertTrue(user_can_join_lesson(self.parent, lesson))
+
+        Invoice.objects.create(
+            student=own_child, student_code=own_adm.code,
+            title="Own child's fee", amount=20, status="unpaid")
+        self.assertFalse(user_can_join_lesson(self.parent, lesson))
+
     def test_parent_can_access_legacy_lesson_linked_only_by_child_user_id(self):
         child = make_user("legacy-child@example.com", "student", "Legacy Child",
                           parent=self.parent)
