@@ -2628,6 +2628,10 @@ class LessonViewSet(viewsets.ModelViewSet):
         if len(roster) >= (lesson.seats or 30):
             return Response({"error": "group_full"}, status=400)
         adm = reg_owner(student_code)
+        if not adm:
+            return Response({"error": "bad_student"}, status=400)
+        if lesson.course and norm_text(adm.course) != norm_text(lesson.course):
+            return Response({"error": "course_mismatch"}, status=400)
         blocked = policy.guard_timetable_change(adm, None, me)
         if blocked == "account_terminated":
             return Response({"error": blocked}, status=403)
