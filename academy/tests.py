@@ -1723,6 +1723,8 @@ class TrialBookingFlowTests(TestCase):
             "trial-student@example.com", "student", "Trial Student", parent=self.parent)
         self.teacher = make_user("trial-teacher@example.com", "teacher", "Trial Teacher")
         self.profile = TeacherProfile.objects.create(user=self.teacher, active=True)
+        self.course = Course.objects.create(name="Noorani Qaida")
+        self.profile.courses.add(self.course)
         self.admission = Admission.objects.create(
             user=self.student, parent=self.parent, code="NQ-TRIAL1", course="Noorani Qaida")
         self.public_client = APIClient()
@@ -1730,6 +1732,22 @@ class TrialBookingFlowTests(TestCase):
         self.admin_client.force_authenticate(self.admin)
         self.parent_client = APIClient()
         self.parent_client.force_authenticate(self.parent)
+
+    def test_trial_approval_rejects_teacher_not_assigned_to_course(self):
+        other = make_user("trial-other-teacher@example.com", "teacher", "Other Trial Teacher")
+        TeacherProfile.objects.create(user=other, active=True)
+        created = self.public_client.post("/api/bookings/", {
+            "name": "Trial Parent", "phone": "+923001234567",
+            "course": "Noorani Qaida", "slot": "Evening",
+        }, format="json")
+        start = int((timezone.now() + timedelta(days=1)).timestamp() * 1000)
+        denied = self.admin_client.post("/api/bookings/%s/decide/" % created.json()["id"], {
+            "approve": True, "studentId": self.admission.code,
+            "startTs": start, "teacher": other.name,
+        }, format="json")
+        self.assertEqual(denied.status_code, 400)
+        self.assertEqual(denied.json()["error"], "teacher_course_mismatch")
+        self.assertFalse(Lesson.objects.filter(trial_booking=created.json()["id"]).exists())
 
     def test_trial_approval_requires_and_links_student_admission(self):
         created = self.public_client.post("/api/bookings/", {
