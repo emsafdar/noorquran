@@ -2900,8 +2900,18 @@ class LessonViewSet(viewsets.ModelViewSet):
         codes = []
         if lesson.student_code: codes.append(lesson.student_code)
         if lesson.admission_id: codes.append(lesson.admission.code)
-        codes.extend(str(entry.get("studentId") or "").strip() for entry in (lesson.roster or []) if isinstance(entry, dict))
-        codes = list(dict.fromkeys(code for code in codes if code))
+        if lesson.student_uid:
+            codes.extend(Admission.objects.filter(user_id=lesson.student_uid).values_list("code", flat=True))
+        for entry in (lesson.roster or []):
+            if not isinstance(entry, dict): continue
+            student_code = str(entry.get("studentId") or "").strip()
+            if student_code:
+                codes.append(student_code)
+            else:
+                uid_value = str(entry.get("studentUid") or "")
+                if uid_value.startswith("u-") and uid_value[2:].isdigit():
+                    codes.extend(Admission.objects.filter(user_id=int(uid_value[2:])).values_list("code", flat=True))
+        codes = list(dict.fromkeys(code for code in codes if code and reg_owner(code)))
         if not codes:
             return Response({"error": "class_has_no_students"}, status=400)
         lesson.progress_report = progress_report
@@ -2915,7 +2925,8 @@ class LessonViewSet(viewsets.ModelViewSet):
             Assignment.objects.create(student_code=code, title=("Class homework: " + (lesson.course or "Quran lesson"))[:200], desc=homework_detail, status="assigned", by=me.name or "Teacher")
             message = "New homework: %s" % (lesson.course or "Quran lesson")
             if adm.user_id: notify(adm.user, "homework", message)
-            if adm.parent_id and adm.parent_id != adm.user_id: notify(adm.parent, "homework", message)
+            parent = adm.parent or (adm.user.parent if adm.user_id else None)
+            if parent and parent.id != adm.user_id: notify(parent, "homework", message)
         return Response({"ok": True, "lesson": LessonSerializer(lesson, context={"request": request}).data, "homeworkCreatedFor": codes})
 
     @action(detail=True, methods=["post"])
