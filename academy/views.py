@@ -1436,28 +1436,40 @@ class AdmissionViewSet(viewsets.ModelViewSet):
             "quizTotal": adm.quiz_total, "quizAt": adm.quiz_at}})
 
     @action(detail=False, methods=["post"], permission_classes=[IsTeacherOrAdmin])
+    @transaction.atomic
     def update_progress(self, request):
         code = str(request.data.get("studentId") or "")[:40]
-        adm = reg_owner(code)
+        adm = Admission.objects.select_for_update().select_related(
+            "user", "parent").filter(code=code).first()
         if not adm:
             return Response({"error": "missing_student"}, status=400)
         me = request.user
         if me.role == "teacher" and code not in teacher_student_codes(me):
             return Response({"error": "forbidden"}, status=403)
+        update_fields = []
         for f in ("sabaq", "sabqi", "manzil"):
             if f in request.data:
                 setattr(adm, f, str(request.data[f])[:200])
+                update_fields.append(f)
         if "attendance" in request.data:
             try:
                 adm.attendance = max(0, min(1000, int(request.data["attendance"])))
             except (TypeError, ValueError):
-                pass
+                return Response({"error": "bad_attendance"}, status=400)
+            update_fields.append("attendance")
         if "note" in request.data:
             adm.notes = str(request.data["note"])[:500]
-        adm.save()
-        if adm.user_id:
-            notify(adm.user, "progress",
-                   "Progress updated for %s: Sabaq %s" % (adm.user.name, adm.sabaq or "—"))
+            update_fields.append("notes")
+        if update_fields:
+            adm.save(update_fields=update_fields)
+            text = "Progress updated for %s: Sabaq %s" % (
+                adm.user.name if adm.user_id else code, adm.sabaq or "—")
+            notified = set()
+            if adm.user_id:
+                notify(adm.user, "progress", text)
+                notified.add(adm.user_id)
+            if adm.parent_id and adm.parent_id not in notified:
+                notify(adm.parent, "progress", text)
         return Response({"ok": True})
 
 
