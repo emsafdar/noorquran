@@ -2337,10 +2337,12 @@ class LessonViewSet(viewsets.ModelViewSet):
             notify(teacher, "lesson", "Class assigned to you: %s on %s."
                    % (lesson.course, lesson.starts_at))
         if student_uid:
-            notify(User.objects.get(pk=student_uid), "lesson",
-                   ("Class scheduled: %s with %s." % (lesson.course, teacher_name))
-                   if teacher else ("Class requested: %s. Staff will assign a teacher."
-                                    % lesson.course))
+            family_text = (("Class scheduled: %s with %s." % (lesson.course, teacher_name))
+                           if teacher else ("Class requested: %s. Staff will assign a teacher."
+                                            % lesson.course))
+            notify(User.objects.get(pk=student_uid), "lesson", family_text)
+            if adm and adm.parent_id and adm.parent_id != student_uid:
+                notify(adm.parent, "lesson", family_text)
         if not teacher:
             notify_admins("lesson", "Class needs a teacher: %s for %s."
                           % (lesson.course, student_code or "group"))
@@ -2399,9 +2401,15 @@ class LessonViewSet(viewsets.ModelViewSet):
             link_admission_teacher(adm, teacher)
             notify(teacher, "lesson", "Reserved for individual class: %s on %s."
                    % (course, lesson.starts_at))
-            notify(me, "lesson", "Individual class booked: %s with %s." % (course, teacher.name))
+            family_text = "Individual class scheduled: %s with %s." % (course, teacher.name)
         else:
             notify_admins("lesson", "Class needs a teacher: %s for %s." % (course, student_code))
+            family_text = "Individual class requested: %s. Staff will assign a teacher."
+                          % course
+        if adm and adm.user_id:
+            notify(adm.user, "lesson", family_text)
+        if adm and adm.parent_id and adm.parent_id != adm.user_id:
+            notify(adm.parent, "lesson", family_text)
         return Response({"ok": True, "lesson": LessonSerializer(lesson).data}, status=201)
 
     @action(detail=True, methods=["post"])
@@ -2453,7 +2461,12 @@ class LessonViewSet(viewsets.ModelViewSet):
         link_admission_teacher(linked_admission, teacher)
         notify(teacher, "lesson", "Class confirmed for you: %s on %s."
                % (lesson.course, lesson.starts_at))
-        if lesson.student_uid:
+        if linked_admission and linked_admission.user_id:
+            family_text = "Class confirmed: %s with %s." % (lesson.course, teacher.name)
+            notify(linked_admission.user, "lesson", family_text)
+            if linked_admission.parent_id and linked_admission.parent_id != linked_admission.user_id:
+                notify(linked_admission.parent, "lesson", family_text)
+        elif lesson.student_uid:
             notify(User.objects.get(pk=lesson.student_uid), "lesson",
                    "Class confirmed: %s with %s." % (lesson.course, teacher.name))
         return Response({"ok": True, "lesson": LessonSerializer(lesson).data})
