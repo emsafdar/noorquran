@@ -972,6 +972,42 @@ class LessonPermissionTests(TestCase):
         group.refresh_from_db()
         self.assertEqual(group.roster, [])
 
+    def test_unpaid_sibling_invoice_does_not_block_other_child_attendance(self):
+        child_one = make_user(
+            "multi-child-one@example.com", "student", "Child One", parent=self.parent)
+        child_two = make_user(
+            "multi-child-two@example.com", "student", "Child Two", parent=self.parent)
+        adm_one = Admission.objects.create(
+            user=child_one, parent=self.parent, code="NQ-MULTI1",
+            course=self.course.name)
+        adm_two = Admission.objects.create(
+            user=child_two, parent=self.parent, code="NQ-MULTI2",
+            course=self.course.name)
+        Invoice.objects.create(
+            student=child_two, student_code=adm_two.code,
+            title="Sibling fee", amount=20, status="unpaid")
+        lesson = Lesson.objects.create(
+            teacher=self.teacher, course=self.course.name,
+            student_code=adm_one.code, student_uid=child_one.id,
+            starts_at=timezone.now(), duration_min=30,
+            status="scheduled", room="class-multi-child")
+        self.client.force_authenticate(self.parent)
+
+        allowed = self.client.post("/api/lessons/mark_attendance/", {
+            "room": lesson.room, "role": "observer",
+        }, format="json")
+        self.assertEqual(allowed.status_code, 200)
+        self.assertTrue(allowed.json()["matched"])
+
+        Invoice.objects.create(
+            student=child_one, student_code=adm_one.code,
+            title="Child one fee", amount=20, status="unpaid")
+        blocked = self.client.post("/api/lessons/mark_attendance/", {
+            "room": lesson.room, "role": "observer",
+        }, format="json")
+        self.assertEqual(blocked.status_code, 402)
+        self.assertEqual(blocked.json()["error"], "payment_required")
+
     def test_attendance_role_is_derived_from_token_not_request_body(self):
         lesson = self.make_lesson(when=timezone.now())
         Invoice.objects.create(
