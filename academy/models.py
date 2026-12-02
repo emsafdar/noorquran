@@ -411,6 +411,9 @@ class Lesson(models.Model):
     attended = models.JSONField(default=dict)
     auto = models.BooleanField(default=False)
     note = models.CharField(max_length=300, blank=True, default="")
+    progress_report = models.TextField(blank=True, default="")
+    homework_detail = models.TextField(blank=True, default="")
+    teacher_remarks = models.TextField(blank=True, default="")
     trial_booking = models.CharField(max_length=16, blank=True, default="")
     admission = models.ForeignKey(
         Admission, null=True, blank=True, on_delete=models.SET_NULL, related_name="lessons")
@@ -535,6 +538,7 @@ class Attempt(models.Model):
     answers = models.JSONField(default=list)
     score = models.PositiveIntegerField(default=0)
     total = models.PositiveIntegerField(default=0)
+    remarks = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
 
 
