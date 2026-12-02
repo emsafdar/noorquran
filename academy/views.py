@@ -684,6 +684,13 @@ class CourseViewSet(PublicReadMixin, viewsets.ModelViewSet):
     lookup_field = "slug"
     lookup_url_kwarg = "pk"
 
+    def get_queryset(self):
+        qs = super().get_queryset()
+        u = self.request.user
+        if not (u.is_authenticated and (u.role == "admin" or u.is_staff)):
+            qs = qs.filter(active=True)
+        return qs
+
     def perform_create(self, serializer):
         data = dict(serializer.validated_data)
         slug = str(self.request.data.get("id") or data.get("slug") or "").strip()[:40]
@@ -703,6 +710,9 @@ class PackageViewSet(PublicReadMixin, viewsets.ModelViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
+        u = self.request.user
+        if not (u.is_authenticated and (u.role == "admin" or u.is_staff)):
+            qs = qs.filter(active=True)
         course = self.request.query_params.get("course") or self.request.query_params.get("courseId")
         if course:
             c = str(course).strip()
