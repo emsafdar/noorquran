@@ -3158,6 +3158,16 @@ class AssignmentViewSet(viewsets.ModelViewSet):
             scoped = qs.filter(student_code__in=codes)
         return scoped[:200] if self.action == "list" else scoped
 
+    def perform_update(self, serializer):
+        me = self.request.user
+        code = str(serializer.validated_data.get(
+            "student_code", serializer.instance.student_code) or "")[:40]
+        if me.role == "teacher":
+            if code not in teacher_student_codes(me):
+                raise serializers.ValidationError("forbidden_student")
+            serializer.validated_data.pop("by", None)
+        serializer.save()
+
     def list(self, request, *args, **kwargs):
         return Response({"ok": True, "assignments": AssignmentSerializer(self.get_queryset(), many=True).data})
 
