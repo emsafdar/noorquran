@@ -9,6 +9,7 @@ Set REDIS_URL to a hosted Redis instance so group broadcasts reach every
 server instance. Roster presence below is held in each process.
 """
 import re
+import secrets
 
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
@@ -76,9 +77,10 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
             return
 
         self.user = user
-        # Never take role/name from the client; derive both from the token.
+        # Never take identity, role or display name from the client.
         self.server_role = role_for_room(user)
         self.server_name = (user.name or "Student")[:60]
+        self.client_id = secrets.token_urlsafe(18)[:32]
         self.group = "class_%s" % "".join(
             c if (c.isalnum() or c in "-_") else "_" for c in self.room
         )
@@ -100,38 +102,65 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
             )
 
     async def receive_json(self, content):
+        if not isinstance(content, dict):
+            return
         kind = str(content.get("t", ""))[:16]
         if kind not in ("signal", "chat", "sync", "join", "leave"):
             return
         if kind == "join":
-            info = {"clientId": str(content.get("clientId", ""))[:32],
-                    "name": self.server_name,
-                    "role": self.server_role}
-            ROOMS.setdefault(self.group, {})[self.channel_name] = info
+            members_for_room = ROOMS.setdefault(self.group, {})
+            existing = members_for_room.get(self.channel_name)
+            info = existing or {"clientId": self.client_id,
+                                 "name": self.server_name,
+                                 "role": self.server_role}
+            members_for_room[self.channel_name] = info
             members = [{"id": v["clientId"], "name": v["name"], "role": v["role"]}
-                       for v in ROOMS[self.group].values() if v.get("clientId")]
+                       for v in members_for_room.values() if v.get("clientId")]
             await self.send_json({"kind": "roster", "room": self.room,
-                                  "you": info["clientId"], "members": members})
-            await self.channel_layer.group_send(
-                self.group,
-                {"type": "room.event", "event": "join", "room": self.room,
-                 "clientId": info["clientId"], "name": info["name"],
-                 "role": info["role"], "sender": self.channel_name},
-            )
+                                  "you": self.client_id, "members": members})
+            if not existing:
+                await self.channel_layer.group_send(
+                    self.group,
+                    {"type": "room.event", "event": "join", "room": self.room,
+                     "clientId": info["clientId"], "name": info["name"],
+                     "role": info["role"], "sender": self.channel_name},
+                )
             return
         if kind == "leave":
             info = ROOMS.get(self.group, {}).pop(self.channel_name, None)
-            await self.channel_layer.group_send(
-                self.group,
-                {"type": "room.event", "event": "leave", "room": self.room,
-                 "clientId": (info or {}).get("clientId"),
-                 "name": (info or {}).get("name"),
-                 "role": (info or {}).get("role")},
-            )
+            if info:
+                await self.channel_layer.group_send(
+                    self.group,
+                    {"type": "room.event", "event": "leave", "room": self.room,
+                     "clientId": info.get("clientId"),
+                     "name": info.get("name"), "role": info.get("role")},
+                )
             return
+        # Only a connection that has joined the room may send classroom data.
+        if self.channel_name not in ROOMS.get(self.group, {}):
+            return
+        data = dict(content)
+        # Client-supplied sender IDs/names/roles are untrusted. Bind all
+        # relayed messages to the authenticated connection identity.
+        data["from"] = self.client_id
+        data["fromId"] = self.client_id
+        data["fromName"] = self.server_name
+        data["role"] = self.server_role
+        if kind == "chat":
+            data["text"] = str(data.get("text") or "")[:2000]
+            if not data["text"]:
+                return
+        elif kind == "signal":
+            payload = data.get("payload")
+            if not isinstance(payload, dict) or payload.get("type") not in (
+                    "offer", "answer", "candidate"):
+                return
+            data["to"] = str(data.get("to") or "")[:32]
+            if not data["to"]:
+                return
         await self.channel_layer.group_send(
             self.group, {"type": "room.event", "event": kind, "room": self.room,
-                         "data": content, "sender": self.channel_name}
+                         "data": data, "sender": self.channel_name}
         )
 
     async def room_event(self, event):
