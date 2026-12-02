@@ -2732,8 +2732,10 @@ class LessonViewSet(viewsets.ModelViewSet):
         return Response({"ok": True, "lesson": LessonSerializer(lesson).data})
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def cancel(self, request, pk=None):
         lesson = self.get_object()
+        lesson = Lesson.objects.select_for_update().get(pk=lesson.pk)
         me = request.user
         staff = me.role == "admin" or me.is_staff
         is_own_teacher = me.role == "teacher" and (lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)})
@@ -2750,7 +2752,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         cr = None
         parts = str(lesson.series_key or "").split("-")
         if len(parts) == 2 and parts[0] == "CR" and parts[1].isdigit():
-            cr = ClassRequest.objects.filter(pk=int(parts[1])).first()
+            cr = ClassRequest.objects.select_for_update().filter(pk=int(parts[1])).first()
         if cr:
             adm = cr.admission or adm
 
@@ -2802,9 +2804,11 @@ class LessonViewSet(viewsets.ModelViewSet):
             if member_user and member_user.id not in notified_users:
                 notify(member_user, "lesson", text)
                 notified_users.add(member_user.id)
-            if member_adm and member_adm.parent_id and member_adm.parent_id not in notified_users:
-                notify(member_adm.parent, "lesson", text)
-                notified_users.add(member_adm.parent_id)
+            member_parent = (member_adm.parent if member_adm else
+                             (member_user.parent if member_user else None))
+            if member_parent and member_parent.id not in notified_users:
+                notify(member_parent, "lesson", text)
+                notified_users.add(member_parent.id)
         if lesson.teacher:
             notify(lesson.teacher, "lesson",
                    "%s cancelled the %s you teach: %s." % (me.name, what, label))
