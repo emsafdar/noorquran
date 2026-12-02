@@ -1713,6 +1713,7 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
     def create(self, request, *args, **kwargs):
         d = request.data
         me = request.user
+        self._expire_stale()
         if me.role not in ("parent", "student", "admin"):
             return Response({"error": "forbidden"}, status=403)
         requested_course = str(d.get("course") or "")[:60]
