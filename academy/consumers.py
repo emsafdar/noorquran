@@ -129,10 +129,23 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
                      "role": info["role"], "sender": self.channel_name},
                 )
             return
-        # Parent accounts may watch their own child's class, but cannot
-        # send classroom controls or participate in classroom chat.
-        if (self.user.role in ("parent", "admin") or self.user.is_staff) and kind in ("signal", "sync", "chat"):
+        # Parent/admin observers are receive-only. They may return WebRTC
+        # answers and ICE candidates so teacher/student video can reach them,
+        # but they cannot initiate offers, chat, sync, or classroom controls.
+        is_observer = self.server_role == "observer" or self.user.role in ("parent", "admin") or self.user.is_staff
+        if is_observer and kind in ("sync", "chat"):
             return
+        if is_observer and kind == "signal":
+            payload = content.get("payload")
+            if not isinstance(payload, dict) or payload.get("type") not in ("answer", "candidate"):
+                return
+            target = str(content.get("to") or "")[:32]
+            target_info = next(
+                (v for v in ROOMS.get(self.group, {}).values()
+                 if v.get("clientId") == target), None
+            )
+            if not target_info or target_info.get("role") not in ("teacher", "student"):
+                return
         if kind == "leave":
             info = ROOMS.get(self.group, {}).pop(self.channel_name, None)
             if info:
