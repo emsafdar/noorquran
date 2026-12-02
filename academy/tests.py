@@ -1166,6 +1166,15 @@ class CashPaymentTests(TestCase):
                                           title="Fee", amount=100)
         self.client = APIClient()
 
+    def test_parent_cannot_use_staff_invoice_creation_action(self):
+        self.client.force_authenticate(self.parent)
+        response = self.client.post("/api/invoices/save/", {
+            "studentId": self.adm.code, "amount": 50, "title": "Unauthorized invoice",
+        }, format="json")
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(Invoice.objects.count(), 1)
+        self.assertFalse(Invoice.objects.filter(title="Unauthorized invoice").exists())
+
     def test_request_cash_then_staff_confirms(self):
         self.client.force_authenticate(self.parent)
         res = self.client.post("/api/invoices/%s/request_cash/" % self.inv.ref)
