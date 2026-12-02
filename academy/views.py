@@ -2755,11 +2755,22 @@ class LessonViewSet(viewsets.ModelViewSet):
             if not in_lesson:
                 return Response({"error": "forbidden"}, status=403)
             role = "student"
-        # Payment gate: student/parent cannot mark attendance/join until fee paid.
+        # Payment gate is scoped to this user's student(s) in this lesson.
+        # An unpaid invoice for a sibling must not block another child's class.
         if role != "observer" and not (staff or is_lesson_teacher) and in_lesson:
-            unpaid_q = Invoice.objects.filter(status__in=("unpaid", "pending_cash")).filter(
-                Q(student_code__in=my_codes) | Q(student_id__in=[me.id]) | Q(student_uid__in=[me.id]) | Q(student__parent=me)
-            )
+            my_lesson_codes = my_codes & lesson_codes
+            my_student_ids = set(Admission.objects.filter(
+                code__in=my_lesson_codes).values_list("user_id", flat=True))
+            if me.role == "student":
+                my_student_ids.add(me.id)
+            unpaid_scope = Q(student_code__in=my_lesson_codes)
+            if my_student_ids:
+                unpaid_scope |= Q(student_id__in=my_student_ids) | Q(student_uid__in=my_student_ids)
+            # Legacy family-level invoices may be attached directly to the parent account.
+            unpaid_scope |= (Q(student_code="") &
+                             (Q(student_id=me.id) | Q(student_uid=me.id)))
+            unpaid_q = Invoice.objects.filter(
+                status__in=("unpaid", "pending_cash")).filter(unpaid_scope)
             if unpaid_q.exists():
                 return Response({"error": "payment_required"}, status=402)
         if matched.status in ("scheduled", "requested") and now >= matched.starts_at - timedelta(minutes=30):
