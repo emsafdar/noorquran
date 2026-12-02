@@ -2415,9 +2415,10 @@ class LessonViewSet(viewsets.ModelViewSet):
         override = str(request.data.get("teacher") or "").strip()[:80]
         teacher = None
         if me.role == "teacher":
-            if lesson.teacher_id and lesson.teacher_id != me.id:
-                return Response({"error": "forbidden"}, status=403)
-            if lesson.teacher_name and lesson.teacher_name.casefold() != me.name.casefold():
+            if lesson.teacher_id:
+                if lesson.teacher_id != me.id:
+                    return Response({"error": "forbidden"}, status=403)
+            elif lesson.teacher_name and lesson.teacher_name.casefold() != me.name.casefold():
                 return Response({"error": "forbidden"}, status=403)
             linked_code = (lesson.admission.code if lesson.admission_id else lesson.student_code)
             if linked_code:
