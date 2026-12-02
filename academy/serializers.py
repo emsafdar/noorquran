@@ -1,5 +1,6 @@
 """JSON shapes mirror the previous server's records (u-/L-/NQ- ids etc.)
 so the existing frontend works unchanged through the API adapter."""
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -737,6 +738,17 @@ class LessonSerializer(serializers.ModelSerializer):
         return obj.duration_min
 
     def to_representation(self, obj):
+        attended = obj.attended or {}
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user and getattr(user, "is_authenticated", False) and user.role in ("parent", "student"):
+            visible_codes = self.context.get("visible_student_codes")
+            if visible_codes is None:
+                visible_codes = set(Admission.objects.filter(
+                    Q(user=user) | Q(parent=user) | Q(email=user.email)
+                ).values_list("code", flat=True))
+            attended = {code: value for code, value in attended.items()
+                        if code in visible_codes}
         return {
             "id": "L-%d" % obj.id,
             "type": obj.lesson_type,
@@ -754,7 +766,7 @@ class LessonSerializer(serializers.ModelSerializer):
             "status": obj.status,
             "tIn": obj.t_in or 0,
             "sIn": obj.s_in or 0,
-            "attended": obj.attended or {},
+            "attended": attended,
             "note": obj.note or "",
             "auto": bool(obj.auto),
             "trialBooking": obj.trial_booking or "",
