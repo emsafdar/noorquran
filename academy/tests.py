@@ -953,6 +953,25 @@ class LessonPermissionTests(TestCase):
         self.assertEqual(self.client.post("/api/lessons/%d/cancel/" % own.pk).status_code, 403)
 
 
+    def test_parent_can_access_legacy_lesson_linked_only_by_child_user_id(self):
+        child = make_user("legacy-child@example.com", "student", "Legacy Child",
+                          parent=self.parent)
+        lesson = Lesson.objects.create(
+            teacher=self.teacher, teacher_name=self.teacher.name,
+            student_uid=child.id, student_code="", starts_at=timezone.now(),
+            duration_min=30, status="scheduled", room="class-legacy-child")
+        self.client.force_authenticate(self.parent)
+
+        listing = self.client.get("/api/lessons/")
+        self.assertTrue(any(row["id"] == "L-%d" % lesson.id
+                            for row in listing.json()["lessons"]))
+        self.assertTrue(user_can_join_lesson(self.parent, lesson))
+        attendance = self.client.post("/api/lessons/mark_attendance/", {
+            "room": lesson.room, "role": "observer",
+        }, format="json")
+        self.assertEqual(attendance.status_code, 200)
+        self.assertTrue(attendance.json()["matched"])
+
     def test_parent_sees_all_open_group_classes_not_only_the_first(self):
         lessons = [
             Lesson.objects.create(
