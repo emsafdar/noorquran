@@ -1289,6 +1289,62 @@ class LessonPermissionTests(TestCase):
         visible = {row["id"] for row in response.json()["lessons"]}
         self.assertTrue(all("L-%d" % lesson.id in visible for lesson in lessons))
 
+    def test_parent_selects_the_correct_child_for_group_attendance(self):
+        child_one = make_user("attend-child-one@example.com", "student",
+                              "Child One", parent=self.parent)
+        child_two = make_user("attend-child-two@example.com", "student",
+                              "Child Two", parent=self.parent)
+        adm_one = Admission.objects.create(
+            user=child_one, parent=self.parent, code="NQ-ATTEND1",
+            course=self.course.name)
+        adm_two = Admission.objects.create(
+            user=child_two, parent=self.parent, code="NQ-ATTEND2",
+            course=self.course.name)
+        lesson = Lesson.objects.create(
+            lesson_type="group", teacher=self.teacher, teacher_name=self.teacher.name,
+            course=self.course.name, roster=[
+                {"studentId": adm_one.code, "studentUid": "u-%d" % child_one.id},
+                {"studentId": adm_two.code, "studentUid": "u-%d" % child_two.id},
+            ], starts_at=timezone.now(), duration_min=30,
+            status="scheduled", room="class-group-attendance-selection")
+        self.client.force_authenticate(self.parent)
+        response = self.client.post("/api/lessons/mark_attendance/", {
+            "room": lesson.room, "studentId": adm_two.code,
+        }, format="json")
+        self.assertEqual(response.status_code, 200)
+        lesson.refresh_from_db()
+        self.assertEqual(lesson.attended, {adm_two.code: 1})
+        adm_one.refresh_from_db()
+        adm_two.refresh_from_db()
+        self.assertEqual(adm_one.attendance, 0)
+        self.assertEqual(adm_two.attendance, 1)
+
+    def test_parent_must_select_child_when_multiple_siblings_share_group(self):
+        child_one = make_user("attend-ambig-one@example.com", "student",
+                              "Child One", parent=self.parent)
+        child_two = make_user("attend-ambig-two@example.com", "student",
+                              "Child Two", parent=self.parent)
+        adm_one = Admission.objects.create(
+            user=child_one, parent=self.parent, code="NQ-AMBIG1",
+            course=self.course.name)
+        adm_two = Admission.objects.create(
+            user=child_two, parent=self.parent, code="NQ-AMBIG2",
+            course=self.course.name)
+        lesson = Lesson.objects.create(
+            lesson_type="group", teacher=self.teacher, teacher_name=self.teacher.name,
+            course=self.course.name, roster=[
+                {"studentId": adm_one.code, "studentUid": "u-%d" % child_one.id},
+                {"studentId": adm_two.code, "studentUid": "u-%d" % child_two.id},
+            ], starts_at=timezone.now(), duration_min=30,
+            status="scheduled", room="class-group-attendance-ambiguous")
+        self.client.force_authenticate(self.parent)
+        response = self.client.post("/api/lessons/mark_attendance/",
+                                    {"room": lesson.room}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "student_selection_required")
+        lesson.refresh_from_db()
+        self.assertEqual(lesson.attended, {})
+
     def test_parent_cannot_join_group_class_for_different_course(self):
         other_student = make_user("group-other@example.com", "student", "Other Child",
                                    parent=self.parent)
