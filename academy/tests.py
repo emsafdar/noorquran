@@ -386,6 +386,38 @@ class StudentOnboardingTests(TestCase):
         self.assertEqual(res.json()["error"], "teacher_course_mismatch")
         self.assertFalse(Lesson.objects.filter(student_code=self.adm.code).exists())
 
+    def test_schedule_rejects_an_explicit_teacher_with_overlapping_class(self):
+        Lesson.objects.create(
+            lesson_type="individual", course=self.course.name,
+            teacher=self.teacher, teacher_name=self.teacher.name,
+            student_code="NQ-OTHER", starts_at=timezone.now() + timedelta(days=1),
+            duration_min=45, status="scheduled", room="class-overlap-existing")
+        res = self.client.post("/api/lessons/schedule/", {
+            "studentId": self.adm.code, "course": self.course.name,
+            "teacher": self.teacher.name, "startTs": self.start, "durMin": 30,
+        }, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.json()["error"], "teacher_busy")
+        self.assertEqual(Lesson.objects.filter(student_code=self.adm.code).count(), 0)
+
+    def test_request_lesson_rejects_assigned_teacher_with_overlapping_class(self):
+        self.adm.teacher = self.teacher.name
+        self.adm.save(update_fields=["teacher"])
+        Lesson.objects.create(
+            lesson_type="individual", course=self.course.name,
+            teacher=self.teacher, teacher_name=self.teacher.name,
+            student_code="NQ-OTHER", starts_at=timezone.now() + timedelta(days=1),
+            duration_min=45, status="scheduled", room="class-overlap-request")
+        parent_client = APIClient()
+        parent_client.force_authenticate(self.parent)
+        res = parent_client.post("/api/lessons/request_lesson/", {
+            "studentId": self.adm.code, "course": self.course.name,
+            "startTs": self.start, "durMin": 30,
+        }, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.json()["error"], "teacher_busy")
+        self.assertFalse(Lesson.objects.filter(student_code=self.adm.code).exists())
+
     def test_schedule_without_a_teacher_stays_requested(self):
         res = self.client.post("/api/lessons/schedule/", {
             "studentId": self.adm.code, "course": "Course Nobody Teaches",
