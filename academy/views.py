@@ -1344,11 +1344,7 @@ class AdmissionViewSet(viewsets.ModelViewSet):
                     email=email, password=password, name=name,
                     phone=phone, role="student")
         else:
-            # Legacy admin-only entry without a login email remains supported.
-            email = "%s+%s@child.local" % ("admin", secrets.token_hex(3))
-            user = User.objects.create_user(
-                email=email, password=secrets.token_urlsafe(18), name=name,
-                phone=phone, role="student")
+            return Response({"error": "email_required"}, status=400)
 
         adm = Admission.objects.create(
             user=user, parent=parent, parent_name=parent_name or (parent.name if parent else ""),
