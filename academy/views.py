@@ -3041,7 +3041,7 @@ class AssignmentViewSet(viewsets.ModelViewSet):
     serializer_class = AssignmentSerializer
 
     def get_permissions(self):
-        if self.action in ("list", "retrieve"):
+        if self.action in ("list", "retrieve", "submit"):
             return [IsAuthenticated()]
         return [IsTeacherOrAdmin()]
 
