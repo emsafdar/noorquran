@@ -131,7 +131,7 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
             return
         # Parent accounts may watch their own child's class, but cannot
         # send classroom controls or participate in classroom chat.
-        if self.user.role == "parent" and kind in ("sync", "chat"):
+        if self.user.role == "parent" and kind in ("signal", "sync", "chat"):
             return
         if kind == "leave":
             info = ROOMS.get(self.group, {}).pop(self.channel_name, None)
