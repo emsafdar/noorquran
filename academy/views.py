@@ -2144,7 +2144,9 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
 
         raw_teacher = str(request.data.get("teacher") or
                           request.data.get("teacherName") or "").strip()[:80]
-        force = bool(request.data.get("force"))
+        force_raw = request.data.get("force", False)
+        force = (force_raw is True or
+                 str(force_raw).strip().lower() in ("1", "true", "yes", "on"))
         teacher = None
         auto = False
         if raw_teacher:
@@ -2171,6 +2173,9 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
             except (TypeError, ValueError):
                 start_ms = 0
             if start_ms:
+                now_ms = ms_now()
+                if start_ms < now_ms + 1800000 or start_ms > now_ms + 400 * 86400000:
+                    return Response({"error": "bad_time"}, status=400)
                 dur0 = clamp_minutes(request.data.get("durMin") or cr.duration_min, 30)
                 slot = ClassSlot.objects.create(request=cr, start_ts=start_ms, duration_min=dur0, rank=(cr.slots.count() + 1))
                 cr.selected_slot = slot
