@@ -2811,12 +2811,14 @@ class AssignmentViewSet(viewsets.ModelViewSet):
         u = self.request.user
         qs = super().get_queryset()
         if u.role == "admin" or u.is_staff:
-            return qs[:200]
-        if u.role == "teacher":
-            return qs.filter(student_code__in=teacher_student_codes(u))[:200]
-        codes = set(Admission.objects.filter(
-            Q(user=u) | Q(parent=u) | Q(email=u.email)).values_list("code", flat=True))
-        return qs.filter(student_code__in=codes)[:200]
+            scoped = qs
+        elif u.role == "teacher":
+            scoped = qs.filter(student_code__in=teacher_student_codes(u))
+        else:
+            codes = set(Admission.objects.filter(
+                Q(user=u) | Q(parent=u) | Q(email=u.email)).values_list("code", flat=True))
+            scoped = qs.filter(student_code__in=codes)
+        return scoped[:200] if self.action == "list" else scoped
 
     def list(self, request, *args, **kwargs):
         return Response({"ok": True, "assignments": AssignmentSerializer(self.get_queryset(), many=True).data})
