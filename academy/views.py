@@ -3070,11 +3070,15 @@ class CertViewSet(viewsets.ModelViewSet):
         adm = reg_owner(code)
         if not adm:
             return Response({"error": "bad_student"}, status=400)
-        if request.user.role == "teacher" and code not in teacher_student_codes(request.user):
-            return Response({"error": "forbidden_student"}, status=403)
+        course = str(request.data.get("course") or "")[:60] or adm.course
+        if request.user.role == "teacher":
+            if code not in teacher_student_codes(request.user):
+                return Response({"error": "forbidden_student"}, status=403)
+            if not teacher_matches_course(request.user, course):
+                return Response({"error": "course_mismatch"}, status=403)
         c = Cert.objects.create(
             user=adm.user, student_code=code, student_name=adm.user.name,
-            course=str(request.data.get("course") or "")[:60] or adm.course,
+            course=course,
             teacher=request.user.name, note=str(request.data.get("note") or "")[:300])
         notify(adm.user, "certificate",
                "Certificate issued for %s (%s). Code: %s" % (adm.user.name, c.course, c.code))
