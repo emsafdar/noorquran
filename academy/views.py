@@ -2204,6 +2204,9 @@ class LessonViewSet(viewsets.ModelViewSet):
                 ).values_list("code", flat=True))
                 mine = (me.role == "teacher" and (lesson.teacher_id == me.id or lesson.teacher_name == me.name)) \
                     or lesson.student_uid == me.id \
+                    or (lesson.admission_id and (
+                        lesson.admission.user_id == me.id or lesson.admission.parent_id == me.id
+                        or lesson.admission.code in adm_codes)) \
                     or (lesson.student_code and lesson.student_code in adm_codes) \
                     or any((s.get("studentUid") == ("u-%d" % me.id) or s.get("studentId") in adm_codes)
                            for s in (lesson.roster or []))
@@ -2240,7 +2243,11 @@ class LessonViewSet(viewsets.ModelViewSet):
         for lesson in qs[:400]:
             if u.role == "teacher" and (lesson.teacher_id == u.id or lesson.teacher_name == u.name):
                 out.append(lesson)
-            elif lesson.student_uid == u.id:
+            elif lesson.student_uid == u.id or (
+                    lesson.admission_id and (
+                        lesson.admission.user_id == u.id or lesson.admission.parent_id == u.id)):
+                out.append(lesson)
+            elif lesson.admission_id and lesson.admission.code in adm_codes:
                 out.append(lesson)
             elif lesson.student_code and lesson.student_code in adm_codes:
                 out.append(lesson)
@@ -2631,6 +2638,8 @@ class LessonViewSet(viewsets.ModelViewSet):
             Q(user=me) | Q(parent=me) | Q(email=me.email)
         ).values_list("code", flat=True))
         lesson_codes = {matched.student_code} if matched.student_code else set()
+        if matched.admission_id:
+            lesson_codes.add(matched.admission.code)
         lesson_codes.update(s.get("studentId") for s in (matched.roster or []) if s.get("studentId"))
         lesson_codes.discard(None)
         in_lesson = bool(my_codes & lesson_codes)
@@ -2699,6 +2708,9 @@ class LessonViewSet(viewsets.ModelViewSet):
                     (me.role == "teacher" and
                      (lesson.teacher_id == me.id or lesson.teacher_name == me.name)) or
                     lesson.student_uid == me.id or
+                    (lesson.admission_id and (
+                        lesson.admission.user_id == me.id or lesson.admission.parent_id == me.id
+                        or lesson.admission.code in adm_codes)) or
                     (lesson.student_code and lesson.student_code in adm_codes) or
                     any(s.get("studentUid") == ("u-%d" % me.id) or s.get("studentId") in adm_codes
                         for s in (lesson.roster or [])))
