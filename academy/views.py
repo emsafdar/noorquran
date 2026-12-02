@@ -1319,7 +1319,7 @@ class AdmissionViewSet(viewsets.ModelViewSet):
         # a phone number alone is not an authorization factor.
         u = request.user
         qs = Admission.objects.filter(
-            Q(user=u) | Q(parent=u) | Q(email=u.email)
+            Q(user=u) | Q(parent=u) | Q(user__parent=u) | Q(email=u.email)
         ).order_by("-created_at")[:20]
         return Response({"ok": True, "regs": AdmissionSerializer(qs, many=True).data})
 
@@ -2466,7 +2466,7 @@ class LessonViewSet(viewsets.ModelViewSet):
             staff = me.role == "admin" or me.is_staff
             if not staff:
                 adm_codes = set(Admission.objects.filter(
-                    Q(user=me) | Q(parent=me) | Q(email=me.email)
+                    Q(user=me) | Q(parent=me) | Q(user__parent=me) | Q(email=me.email)
                 ).values_list("code", flat=True))
                 mine = (me.role == "teacher" and (lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)})) \
                     or lesson.student_uid == me.id \
@@ -2879,7 +2879,10 @@ class LessonViewSet(viewsets.ModelViewSet):
     @transaction.atomic
     def end(self, request, pk=None):
         """Close a live lesson only after its teacher submits a report and homework."""
-        lesson = Lesson.objects.select_for_update().select_related("teacher", "admission", "admission__user", "admission__parent").get(pk=pk)
+        lesson_obj = self.get_object()
+        lesson = Lesson.objects.select_for_update().select_related(
+            "teacher", "admission", "admission__user", "admission__parent"
+        ).get(pk=lesson_obj.pk)
         me = request.user
         if me.role == "teacher" and not (lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)}):
             return Response({"error": "forbidden"}, status=403)
