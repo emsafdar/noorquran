@@ -1691,3 +1691,54 @@ class InboxRecipientScopeTests(TestCase):
         }, format="json")
         self.assertEqual(denied.status_code, 400)
 
+class TrialBookingFlowTests(TestCase):
+    def setUp(self):
+        self.admin = make_user("trial-admin@example.com", "admin", "Trial Admin", is_staff=True)
+        self.parent = make_user("trial-parent@example.com", "parent", "Trial Parent")
+        self.student = make_user(
+            "trial-student@example.com", "student", "Trial Student", parent=self.parent)
+        self.teacher = make_user("trial-teacher@example.com", "teacher", "Trial Teacher")
+        self.profile = TeacherProfile.objects.create(user=self.teacher, active=True)
+        self.admission = Admission.objects.create(
+            user=self.student, parent=self.parent, code="NQ-TRIAL1", course="Noorani Qaida")
+        self.public_client = APIClient()
+        self.admin_client = APIClient()
+        self.admin_client.force_authenticate(self.admin)
+        self.parent_client = APIClient()
+        self.parent_client.force_authenticate(self.parent)
+
+    def test_trial_approval_requires_and_links_student_admission(self):
+        created = self.public_client.post("/api/bookings/", {
+            "name": "Trial Parent", "phone": "+923001234567",
+            "course": "Noorani Qaida", "slot": "Evening",
+        }, format="json")
+        self.assertEqual(created.status_code, 201)
+        ref = created.json()["id"]
+        start = int((timezone.now() + timedelta(days=1)).timestamp() * 1000)
+
+        missing = self.admin_client.post("/api/bookings/%s/decide/" % ref, {
+            "approve": True, "startTs": start, "teacher": self.teacher.name,
+        }, format="json")
+        self.assertEqual(missing.status_code, 400)
+        self.assertEqual(missing.json()["error"], "student_required")
+
+        approved = self.admin_client.post("/api/bookings/%s/decide/" % ref, {
+            "approve": True, "studentId": self.admission.code,
+            "startTs": start, "teacher": self.teacher.name,
+        }, format="json")
+        self.assertEqual(approved.status_code, 200)
+        lesson = Lesson.objects.get(trial_booking=ref)
+        self.assertEqual(lesson.student_code, self.admission.code)
+        self.assertEqual(lesson.student_uid, self.student.id)
+        self.assertEqual(lesson.admission_id, self.admission.id)
+        self.assertTrue(Notification.objects.filter(
+            user=self.student, kind="lesson").exists())
+        self.assertTrue(Notification.objects.filter(
+            user=self.parent, kind="lesson").exists())
+        self.assertTrue(user_can_join_lesson(self.parent, lesson))
+
+        visible = self.parent_client.get("/api/lessons/")
+        self.assertEqual(visible.status_code, 200)
+        self.assertTrue(any(x["id"] == "L-%d" % lesson.id
+                            for x in visible.json()["lessons"]))
+
