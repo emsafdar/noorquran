@@ -1381,11 +1381,17 @@ class TeacherLinkedStudentScopeTests(TestCase):
             "scope-other-student@example.com", "student", "Unlinked Student")
         self.linked = Admission.objects.create(
             user=self.student, code="NQ-SCOPE1", course="Tajweed")
+        self.linked_by_admission = Admission.objects.create(
+            user=self.student, code="NQ-SCOPE3", course="Qaida")
         self.unlinked = Admission.objects.create(
             user=self.other_student, code="NQ-SCOPE2", course="Tajweed")
         Lesson.objects.create(
             teacher=self.teacher, teacher_name=self.teacher.name,
             student_code=self.linked.code, student_uid=self.student.id,
+            starts_at=timezone.now() + timedelta(days=1), status="scheduled")
+        Lesson.objects.create(
+            teacher=self.teacher, teacher_name=self.teacher.name,
+            admission=self.linked_by_admission, student_uid=self.student.id,
             starts_at=timezone.now() + timedelta(days=1), status="scheduled")
         Lesson.objects.create(
             teacher=self.other_teacher, teacher_name=self.other_teacher.name,
@@ -1397,13 +1403,17 @@ class TeacherLinkedStudentScopeTests(TestCase):
     def test_admissions_list_count_and_detail_are_teacher_scoped(self):
         response = self.client.get("/api/admissions/?limit=1")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["total"], 1)
-        self.assertEqual(
-            [row["id"] for row in response.json()["regs"]], [self.linked.code])
+        self.assertEqual(response.json()["total"], 2)
+        self.assertEqual(len(response.json()["regs"]), 1)
+        self.assertIn(response.json()["regs"][0]["id"],
+                      {self.linked.code, self.linked_by_admission.code})
 
         allowed = self.client.get("/api/admissions/%s/" % self.linked.pk)
+        allowed_fk = self.client.get(
+            "/api/admissions/%s/" % self.linked_by_admission.pk)
         denied = self.client.get("/api/admissions/%s/" % self.unlinked.pk)
         self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(allowed_fk.status_code, 200)
         self.assertEqual(denied.status_code, 404)
 
     def test_progress_read_and_write_require_a_linked_student(self):
