@@ -2126,3 +2126,81 @@ class ReviewSubmissionTests(TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(Review.objects.count(), 0)
 
+class AdminAdmissionAccountFlowTests(TestCase):
+    def setUp(self):
+        self.admin = make_user(
+            "admission-admin@example.com", "admin", "Admission Admin", is_staff=True)
+        self.client = APIClient()
+        self.client.force_authenticate(self.admin)
+
+    def test_admin_can_create_parent_login_with_child_admission(self):
+        response = self.client.post("/api/admissions/save/", {
+            "studentName": "Trial Child", "parentName": "Trial Parent",
+            "email": "trial-parent@example.com", "password": "trial-pass-123",
+            "phone": "+923001234567", "course": "Tajweed",
+        }, format="json")
+        self.assertEqual(response.status_code, 200)
+        admission = Admission.objects.get(code=response.json()["id"])
+        self.assertEqual(admission.parent.email, "trial-parent@example.com")
+        self.assertEqual(admission.parent.role, "parent")
+        self.assertEqual(admission.user.role, "student")
+        self.assertEqual(admission.user.name, "Trial Child")
+        self.assertEqual(admission.email, "trial-parent@example.com")
+
+        login = APIClient().post("/api/auth/login/", {
+            "email": "trial-parent@example.com", "password": "trial-pass-123",
+        }, format="json")
+        self.assertEqual(login.status_code, 200)
+        parent_client = APIClient()
+        parent_client.credentials(HTTP_AUTHORIZATION="Token " + login.json()["token"])
+        mine = parent_client.get("/api/admissions/mine/")
+        self.assertEqual(mine.status_code, 200)
+        self.assertEqual(mine.json()["regs"][0]["studentName"], "Trial Child")
+
+    def test_existing_parent_email_creates_child_without_changing_parent_login(self):
+        parent = make_user(
+            "existing-parent@example.com", "parent", "Existing Parent", phone="+923009876543")
+        response = self.client.post("/api/admissions/save/", {
+            "studentName": "Existing Parent Child", "parentName": parent.name,
+            "email": parent.email, "phone": parent.phone, "course": "Noorani Qaida",
+        }, format="json")
+        self.assertEqual(response.status_code, 200)
+        admission = Admission.objects.get(code=response.json()["id"])
+        self.assertEqual(admission.parent_id, parent.id)
+        self.assertEqual(admission.user.role, "student")
+        self.assertEqual(admission.user.parent_id, parent.id)
+        self.assertEqual(admission.email, parent.email)
+        parent.refresh_from_db()
+        self.assertEqual(parent.name, "Existing Parent")
+        self.assertTrue(parent.check_password("test-pass-123"))
+
+    def test_new_student_login_requires_password(self):
+        response = self.client.post("/api/admissions/save/", {
+            "studentName": "No Password", "email": "no-password@example.com",
+            "course": "Tajweed",
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "password_required")
+        self.assertFalse(User.objects.filter(email="no-password@example.com").exists())
+
+    def test_editing_child_admission_does_not_replace_child_email_with_parent_email(self):
+        parent = make_user(
+            "edit-parent@example.com", "parent", "Edit Parent", phone="+923001112233")
+        child = make_user(
+            "child-internal@child.local", "student", "Edit Child",
+            phone=parent.phone, parent=parent)
+        admission = Admission.objects.create(
+            user=child, parent=parent, parent_name=parent.name, phone=parent.phone,
+            email=parent.email, course="Tajweed")
+        response = self.client.post("/api/admissions/save/", {
+            "id": admission.code, "studentName": "Updated Child",
+            "parentName": parent.name, "email": parent.email,
+            "phone": parent.phone, "course": "Tajweed",
+        }, format="json")
+        self.assertEqual(response.status_code, 200)
+        child.refresh_from_db()
+        admission.refresh_from_db()
+        self.assertEqual(child.email, "child-internal@child.local")
+        self.assertEqual(child.name, "Updated Child")
+        self.assertEqual(admission.email, parent.email)
+
