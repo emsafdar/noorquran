@@ -2506,7 +2506,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         if u.role == "admin" or u.is_staff:
             return qs[:200]
         adm_codes = set(Admission.objects.filter(
-            Q(user=u) | Q(parent=u) | Q(email=u.email)).values_list("code", flat=True))
+            Q(user=u) | Q(parent=u) | Q(user__parent=u) | Q(email=u.email)).values_list("code", flat=True))
         out = []
         teacher_names = {norm_text(n) for n in teacher_name_aliases(u)} if u.role == "teacher" else set()
         for lesson in qs[:400]:
@@ -3025,7 +3025,7 @@ class LessonViewSet(viewsets.ModelViewSet):
             return Response({"error": "account_terminated"}, status=403)
         teacher = me.role == "teacher"
         my_codes = set(Admission.objects.filter(
-            Q(user=me) | Q(parent=me) | Q(email=me.email)
+            Q(user=me) | Q(parent=me) | Q(user__parent=me) | Q(email=me.email)
         ).values_list("code", flat=True))
         lesson_codes = {matched.student_code} if matched.student_code else set()
         if matched.admission_id:
