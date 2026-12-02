@@ -18,7 +18,7 @@ from rest_framework.test import APIClient
 from .models import (
     AccountRequest, Admission, Assignment, Attempt, Booking, Cert, ClassRequest, ClassSlot, Course, Invoice,
     Lesson, Material, Notification, Package, PackageSlot, Payroll, Quiz, Review, TeacherInterest, TeacherProfile,
-    TeacherProfileChange, User,
+    TeacherProfileChange, SiteSettings, User,
 )
 from .access import user_can_join_lesson
 from .routing import websocket_urlpatterns
@@ -2190,6 +2190,47 @@ class QuizPortalTests(TestCase):
         self.assertEqual(attempts[0]["score"], 2)
         self.assertEqual(attempts[0]["total"], 2)
 
+
+class FamilyDiscountTests(TestCase):
+    def setUp(self):
+        self.admin = make_user("family-discount-admin@example.com", "admin", "Admin")
+        self.client = APIClient()
+        self.client.force_authenticate(self.admin)
+        SiteSettings.objects.update_or_create(
+            pk=1, defaults={"family_discount_pct": 20, "family_discount_min_kids": 3})
+
+    def test_discount_counts_distinct_children_not_multiple_course_admissions(self):
+        parent = make_user("family-discount-parent@example.com", "parent", "Parent")
+        child_one = make_user("family-discount-one@example.com", "student",
+                              "Child One", parent=parent)
+        codes = []
+        for suffix in ("A", "B", "C"):
+            adm = Admission.objects.create(
+                user=child_one, parent=parent, code="NQ-FAM%s" % suffix,
+                course="Tajweed")
+            codes.append(adm.code)
+
+        first = self.client.post("/api/invoices/save/", {
+            "studentId": codes[0], "title": "Monthly fee", "amount": 100,
+        }, format="json")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json()["invoice"]["amount"], 100)
+        self.assertEqual(first.json()["invoice"]["discountPct"], 0)
+        self.assertEqual(first.json()["invoice"]["familyKids"], 1)
+
+        for suffix in ("2", "3"):
+            child = make_user("family-discount-child%s@example.com" % suffix,
+                              "student", "Child " + suffix, parent=parent)
+            Admission.objects.create(
+                user=child, parent=parent, code="NQ-FAM%s" % suffix,
+                course="Tajweed")
+        second = self.client.post("/api/invoices/save/", {
+            "studentId": codes[1], "title": "Monthly fee", "amount": 100,
+        }, format="json")
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json()["invoice"]["amount"], 80)
+        self.assertEqual(second.json()["invoice"]["discountPct"], 20)
+        self.assertEqual(second.json()["invoice"]["familyKids"], 3)
 
 class BulkFeeTests(TestCase):
     def setUp(self):
