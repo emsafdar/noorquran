@@ -16,7 +16,7 @@ from rest_framework.test import APIClient
 
 from .models import (
     AccountRequest, Admission, Attempt, Booking, Cert, ClassRequest, ClassSlot, Course, Invoice,
-    Lesson, Notification, Package, PackageSlot, Quiz, TeacherInterest, TeacherProfile,
+    Lesson, Material, Notification, Package, PackageSlot, Quiz, TeacherInterest, TeacherProfile,
     TeacherProfileChange, User,
 )
 from .access import user_can_join_lesson
@@ -1592,6 +1592,9 @@ class TeacherLinkedStudentScopeTests(TestCase):
 
     def setUp(self):
         self.teacher = make_user("scope-teacher@example.com", "teacher", "Scope Teacher")
+        self.tajweed = Course.objects.create(name="Tajweed")
+        self.teacher_profile = TeacherProfile.objects.create(user=self.teacher, active=True)
+        self.teacher_profile.courses.add(self.tajweed)
         self.other_teacher = make_user(
             "scope-other-teacher@example.com", "teacher", "Other Teacher")
         self.parent = make_user("scope-parent@example.com", "parent", "Linked Parent")
@@ -1739,6 +1742,33 @@ class TeacherLinkedStudentScopeTests(TestCase):
             "dueTs": 123456,
         }, format="json")
         self.assertEqual(allowed.status_code, 201)
+
+    def test_teacher_material_create_and_edit_are_course_scoped(self):
+        allowed = self.client.post("/api/materials/", {
+            "title": "Tajweed lesson", "kind": "text",
+            "course": "Tajweed", "body": "Madd rules",
+        }, format="json")
+        self.assertEqual(allowed.status_code, 201)
+        material_id = allowed.json()["id"]
+
+        denied = self.client.post("/api/materials/", {
+            "title": "Qaida lesson", "kind": "text",
+            "course": "Qaida", "body": "Letters",
+        }, format="json")
+        self.assertEqual(denied.status_code, 400)
+
+        foreign = Material.objects.create(
+            title="Other teacher resource", kind="text", course="Tajweed",
+            body="Private edit target", by=self.other_teacher.name)
+        denied_edit = self.client.patch("/api/materials/%d/" % foreign.id, {
+            "title": "Changed by another teacher",
+        }, format="json")
+        self.assertEqual(denied_edit.status_code, 403)
+
+        allowed_edit = self.client.patch("/api/materials/%s/" % material_id, {
+            "title": "Updated Tajweed lesson",
+        }, format="json")
+        self.assertEqual(allowed_edit.status_code, 200)
 
     def test_invoice_list_detail_and_creation_are_teacher_scoped(self):
         own = Invoice.objects.create(
