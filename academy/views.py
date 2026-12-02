@@ -2330,6 +2330,11 @@ class LessonViewSet(viewsets.ModelViewSet):
             return [IsTeacherOrAdmin()]
         return [IsAuthenticated()]
 
+    def create(self, request, *args, **kwargs):
+        # Raw serializer creation bypasses student, teacher and timetable checks.
+        # All new lessons must go through the validated scheduling action.
+        return Response({"error": "use_schedule_endpoint"}, status=405)
+
     def get_object(self):
         lesson = super().get_object()
         if self.action in ("update", "partial_update", "destroy"):
