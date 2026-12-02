@@ -1467,13 +1467,15 @@ class TeacherLinkedStudentScopeTests(TestCase):
         self.teacher = make_user("scope-teacher@example.com", "teacher", "Scope Teacher")
         self.other_teacher = make_user(
             "scope-other-teacher@example.com", "teacher", "Other Teacher")
-        self.student = make_user("scope-student@example.com", "student", "Linked Student")
+        self.parent = make_user("scope-parent@example.com", "parent", "Linked Parent")
+        self.student = make_user(
+            "scope-student@example.com", "student", "Linked Student", parent=self.parent)
         self.other_student = make_user(
             "scope-other-student@example.com", "student", "Unlinked Student")
         self.linked = Admission.objects.create(
-            user=self.student, code="NQ-SCOPE1", course="Tajweed")
+            user=self.student, parent=self.parent, code="NQ-SCOPE1", course="Tajweed")
         self.linked_by_admission = Admission.objects.create(
-            user=self.student, code="NQ-SCOPE3", course="Qaida")
+            user=self.student, parent=self.parent, code="NQ-SCOPE3", course="Qaida")
         self.unlinked = Admission.objects.create(
             user=self.other_student, code="NQ-SCOPE2", course="Tajweed")
         Lesson.objects.create(
@@ -1522,6 +1524,25 @@ class TeacherLinkedStudentScopeTests(TestCase):
         self.assertEqual(allowed.status_code, 200)
         self.linked.refresh_from_db()
         self.assertEqual(self.linked.sabaq, "Alif")
+
+    def test_parent_sees_and_can_join_lesson_linked_only_by_admission_fk(self):
+        lesson = Lesson.objects.create(
+            teacher=self.teacher, admission=self.linked_by_admission,
+            starts_at=timezone.now() + timedelta(minutes=1),
+            duration_min=30, status="scheduled", room="class-admission-only")
+        parent_client = APIClient()
+        parent_client.force_authenticate(self.parent)
+
+        listing = parent_client.get("/api/lessons/")
+        self.assertEqual(listing.status_code, 200)
+        row = next(x for x in listing.json()["lessons"] if x["id"] == "L-%d" % lesson.id)
+        self.assertEqual(row["studentId"], self.linked_by_admission.code)
+        self.assertEqual(row["studentUid"], "u-%d" % self.student.id)
+
+        rooms = parent_client.get("/api/lessons/live_rooms/")
+        self.assertEqual(rooms.status_code, 200)
+        self.assertTrue(any(x["short"] == "class-admission-only" for x in rooms.json()["rooms"]))
+        self.assertTrue(user_can_join_lesson(self.parent, lesson))
 
     def test_homework_list_create_and_detail_are_teacher_scoped(self):
         from .models import Assignment
