@@ -3597,9 +3597,10 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         })
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def request_cash(self, request, pk=None):
         """Parent/student asks to pay cash. Only staff can confirm receipt."""
-        inv = self.get_object()
+        inv = Invoice.objects.select_for_update().get(pk=self.get_object().pk)
         me = request.user
         if not owns_reg(me, inv.student_code):
             return Response({"error": "forbidden"}, status=403)
@@ -3616,8 +3617,9 @@ class InvoiceViewSet(viewsets.ModelViewSet):
         return Response({"ok": True, "invoice": InvoiceSerializer(inv).data})
 
     @action(detail=True, methods=["post"], permission_classes=[IsAdmin])
+    @transaction.atomic
     def pay(self, request, pk=None):
-        inv = self.get_object()
+        inv = Invoice.objects.select_for_update().get(pk=self.get_object().pk)
         if inv.status == "paid":
             return Response({"ok": True, "invoice": InvoiceSerializer(inv).data})
         inv.status = "paid"
