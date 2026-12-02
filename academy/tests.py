@@ -2188,6 +2188,14 @@ class AdminAdmissionAccountFlowTests(TestCase):
         self.assertEqual(first.json()["id"], second.json()["id"])
         self.assertEqual(Admission.objects.filter(parent=parent).count(), 1)
 
+    def test_new_admission_requires_a_login_email(self):
+        response = self.client.post("/api/admissions/save/", {
+            "studentName": "No Login Email", "course": "Tajweed",
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "email_required")
+        self.assertFalse(Admission.objects.filter(course="Tajweed").exists())
+
     def test_new_student_login_requires_password(self):
         response = self.client.post("/api/admissions/save/", {
             "studentName": "No Password", "email": "no-password@example.com",
