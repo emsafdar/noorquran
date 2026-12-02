@@ -1391,6 +1391,8 @@ class BookingViewSet(viewsets.ModelViewSet):
         if not adm:
             return Response({"error": "student_required" if not student_code else "bad_student"},
                             status=400)
+        if b.course and adm.course and norm_text(b.course) != norm_text(adm.course):
+            return Response({"error": "student_course_mismatch"}, status=400)
         try:
             start_ms = int(request.data.get("startTs") or 0)
         except (TypeError, ValueError):
