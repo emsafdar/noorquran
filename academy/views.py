@@ -2339,7 +2339,8 @@ class LessonViewSet(viewsets.ModelViewSet):
                      for s in (lesson.roster or [])):
                 out.append(lesson)
             elif u.role != "student" and not lesson.student_uid and lesson.status == "scheduled" and not lesson.roster:
-                out.append(lesson)  # open group class for staff/parents            if len(out) >= 200:
+                out.append(lesson)  # open group class for staff/parents
+            if len(out) >= 200:
                 break
         return out
 
