@@ -2924,7 +2924,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         for code in codes:
             adm = reg_owner(code)
             if not adm: continue
-            Assignment.objects.create(student_code=code, title=("Class homework: " + (lesson.course or "Quran lesson"))[:200], desc=homework_detail, status="assigned", by=me.name or "Teacher", feedback=(teacher_remarks if lesson.lesson_type != "group" and len(codes) == 1 else ""))
+            Assignment.objects.create(student_code=code, title=("Class homework: " + (lesson.course or "Quran lesson"))[:200], desc=homework_detail, status="assigned", by=me.name or "Teacher", feedback=teacher_remarks)
             message = "New homework: %s" % (lesson.course or "Quran lesson")
             if adm.user_id: notify(adm.user, "homework", message)
             parent = adm.parent or (adm.user.parent if adm.user_id else None)
@@ -3091,6 +3091,16 @@ class LessonViewSet(viewsets.ModelViewSet):
                 return Response({"error": "payment_required"}, status=402)
         if matched.status in ("scheduled", "requested") and now >= matched.starts_at - timedelta(minutes=30):
             matched.status = "live"
+        # A teacher may host only one live room at a time, including when
+        # two separately scheduled classes happen to overlap.
+        if role == "teacher":
+            active_other = Lesson.objects.filter(
+                status="live"
+            ).exclude(pk=matched.pk).filter(
+                Q(teacher=me) | Q(teacher_name__iexact=me.name)
+            ).exists()
+            if active_other:
+                return Response({"error": "teacher_already_in_live_class"}, status=409)
         if role != "observer":
             now_ms = ms_now()
             if role == "teacher":
@@ -3137,7 +3147,9 @@ class LessonViewSet(viewsets.ModelViewSet):
         for lesson in Lesson.objects.filter(status__in=("scheduled", "live")).order_by("starts_at")[:200]:
             if not lesson.starts_at:
                 continue
-            if not (now >= lesson.starts_at - timedelta(minutes=10) and
+            # Include classes starting within five minutes so dashboards can
+            # show the amber "get ready" state before the room opens.
+            if not (now >= lesson.starts_at - timedelta(minutes=5) and
                     now <= lesson.starts_at + timedelta(minutes=lesson.duration_min + 30)):
                 continue
             show = (me.role == "admin" or me.is_staff or
@@ -3155,8 +3167,6 @@ class LessonViewSet(viewsets.ModelViewSet):
             if not show and me.role == "parent" and me.email and lesson.student_code:
                 adm = reg_owner(lesson.student_code)
                 show = bool(adm and adm.email == me.email)
-            if me.role == "admin" or me.is_staff:
-                show = show and lesson.status == "live"
             if not show:
                 continue
             roster = [entry for entry in (lesson.roster or []) if isinstance(entry, dict)]
@@ -4057,6 +4067,43 @@ class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
             policy.apply_unpaid_enforcement()
         except Exception:
             pass
+        # Create one persistent reminder per user/class five minutes before
+        # start. The normal notification poll delivers it to the header bell.
+        now = timezone.now()
+        upcoming = Lesson.objects.filter(
+            status="scheduled", starts_at__gt=now,
+            starts_at__lte=now + timedelta(minutes=5)
+        ).select_related("teacher", "admission", "admission__user", "admission__parent")[:100]
+        for lesson in upcoming:
+            codes = set()
+            if lesson.student_code:
+                codes.add(lesson.student_code)
+            if lesson.admission_id:
+                codes.add(lesson.admission.code)
+            if lesson.student_uid:
+                codes.update(Admission.objects.filter(user_id=lesson.student_uid).values_list("code", flat=True))
+            for entry in (lesson.roster or []):
+                if isinstance(entry, dict) and entry.get("studentId"):
+                    codes.add(str(entry.get("studentId")))
+            admissions = [a for a in Admission.objects.filter(code__in=codes).select_related("user", "parent")]
+            recipient_ids = set()
+            if lesson.teacher_id:
+                recipient_ids.add(lesson.teacher_id)
+            for admission in admissions:
+                if admission.user_id:
+                    recipient_ids.add(admission.user_id)
+                parent = admission.parent or (admission.user.parent if admission.user_id else None)
+                if parent:
+                    recipient_ids.add(parent.id)
+            if (request.user.role == "admin" or request.user.is_staff) or request.user.id in recipient_ids:
+                label = lesson.course or "Quran class"
+                reminder = "Class in 5 minutes: %s with %s." % (label, lesson.teacher_name or "your teacher")
+                if not Notification.objects.filter(
+                    user=request.user, kind="class_reminder", text=reminder
+                ).exists():
+                    Notification.objects.create(
+                        user=request.user, kind="class_reminder", text=reminder
+                    )
         notifs = list(self.get_queryset())
         unread = Notification.objects.filter(user=request.user, read=False).count()
         return Response({"ok": True, "notifications": NotificationSerializer(notifs, many=True).data,
