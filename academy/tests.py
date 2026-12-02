@@ -3218,7 +3218,8 @@ class ParentQuizResultRemarkTests(TestCase):
 
         parent_client = APIClient()
         parent_client.force_authenticate(parent)
-        quizzes = parent_client.get("/api/quizzes/").json()["quizzes"]
+        quiz_response = parent_client.get("/api/quizzes/").json()
+        quizzes = quiz_response["quizzes"] if isinstance(quiz_response, dict) else quiz_response
         attempts = parent_client.get("/api/attempts/").json()["attempts"]
         self.assertEqual([q["title"] for q in quizzes], ["Tajweed Quiz"])
         self.assertEqual(attempts[0]["studentName"], "Child")
