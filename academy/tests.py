@@ -1649,6 +1649,17 @@ class ClassroomWebsocketTests(TransactionTestCase):
             await teacher.disconnect()
         async_to_sync(run)()
 
+    def test_unconfirmed_lesson_room_is_not_open_to_websocket_members(self):
+        pending = Lesson.objects.create(
+            teacher=None, teacher_name="", student_code=self.adm.code,
+            student_uid=self.parent.id, starts_at=timezone.now() + timedelta(minutes=1),
+            duration_min=30, status="requested", room="class-pending-ws")
+        async def run():
+            comm = self.communicator(self.parent, room=pending.room)
+            connected, _ = await comm.connect()
+            self.assertFalse(connected)
+        async_to_sync(run)()
+
     def test_unknown_room_is_rejected(self):
         async def run():
             comm = self.communicator(self.teacher, room="class-does-not-exist")
