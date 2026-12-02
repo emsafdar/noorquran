@@ -953,6 +953,21 @@ class LessonPermissionTests(TestCase):
         self.assertEqual(self.client.post("/api/lessons/%d/cancel/" % own.pk).status_code, 403)
 
 
+    def test_parent_sees_all_open_group_classes_not_only_the_first(self):
+        lessons = [
+            Lesson.objects.create(
+                lesson_type="group", title="Open group %d" % n,
+                course=self.course.name, teacher=self.teacher,
+                starts_at=timezone.now() + timedelta(days=n),
+                duration_min=30, status="scheduled", room="class-open-group-%d" % n)
+            for n in range(1, 4)
+        ]
+        self.client.force_authenticate(self.parent)
+        response = self.client.get("/api/lessons/")
+        self.assertEqual(response.status_code, 200)
+        visible = {row["id"] for row in response.json()["lessons"]}
+        self.assertTrue(all("L-%d" % lesson.id in visible for lesson in lessons))
+
     def test_parent_cannot_join_group_class_for_different_course(self):
         other_student = make_user("group-other@example.com", "student", "Other Child",
                                    parent=self.parent)
