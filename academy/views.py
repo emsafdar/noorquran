@@ -2287,6 +2287,11 @@ class LessonViewSet(viewsets.ModelViewSet):
             if not adm:
                 return Response({"error": "bad_student"}, status=400)
             student_uid = adm.user_id
+        if me.role == "teacher":
+            if adm and student_code not in teacher_student_codes(me):
+                return Response({"error": "forbidden_student"}, status=403)
+            if teacher and teacher.id != me.id:
+                return Response({"error": "forbidden_teacher"}, status=403)
         blocked = policy.guard_timetable_change(adm, None, me)
         if blocked:
             return Response({"error": blocked}, status=403)
@@ -2350,7 +2355,10 @@ class LessonViewSet(viewsets.ModelViewSet):
         if me.role not in ("parent", "teacher", "admin"):
             return Response({"error": "forbidden"}, status=403)
         student_code = str(d.get("studentId") or "")[:40]
-        if student_code and not owns_reg(me, student_code) and me.role != "admin":
+        if student_code and not (
+                owns_reg(me, student_code) or
+                (me.role == "teacher" and student_code in teacher_student_codes(me)) or
+                me.role == "admin"):
             return Response({"error": "forbidden"}, status=403)
         if not student_code:
             adm = my_admission(me)
@@ -2378,7 +2386,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         lesson = Lesson.objects.create(
             lesson_type="individual", course=course,
             teacher=teacher, teacher_name=teacher.name if teacher else "",
-            student_code=student_code, student_uid=me.id,
+            student_code=student_code, student_uid=adm.user_id if adm else me.id,
             roster=[{"studentId": student_code,
                       "studentUid": ("u-%d" % adm.user_id) if adm else ("u-%d" % me.id),
                       "name": adm.user.name if adm else me.name}],
@@ -2401,17 +2409,33 @@ class LessonViewSet(viewsets.ModelViewSet):
         if not (request.user.role in ("teacher", "admin") or request.user.is_staff):
             return Response({"error": "forbidden"}, status=403)
         lesson = self.get_object()
+        me = request.user
         if policy.lesson_access_blocked(lesson):
             return Response({"error": "account_terminated"}, status=403)
         override = str(request.data.get("teacher") or "").strip()[:80]
         teacher = None
-        if override:
+        if me.role == "teacher":
+            if lesson.teacher_id and lesson.teacher_id != me.id:
+                return Response({"error": "forbidden"}, status=403)
+            if lesson.teacher_name and lesson.teacher_name.casefold() != me.name.casefold():
+                return Response({"error": "forbidden"}, status=403)
+            linked_code = (lesson.admission.code if lesson.admission_id else lesson.student_code)
+            if linked_code:
+                if linked_code not in teacher_student_codes(me):
+                    return Response({"error": "forbidden_student"}, status=403)
+            elif not teacher_matches_course(me, lesson.course):
+                return Response({"error": "course_mismatch"}, status=403)
+            if override:
+                requested_teacher = resolve_teacher(override)
+                if not requested_teacher:
+                    return Response({"error": "bad_teacher"}, status=400)
+                if requested_teacher.id != me.id:
+                    return Response({"error": "forbidden_teacher"}, status=403)
+            teacher = me
+        elif override:
             teacher = resolve_teacher(override)
             if not teacher:
                 return Response({"error": "bad_teacher"}, status=400)
-        elif request.user.role == "teacher" and TeacherProfile.objects.filter(
-                user=request.user, active=True).exists():
-            teacher = request.user
         elif lesson.teacher_id:
             teacher = lesson.teacher
         elif lesson.teacher_name:
@@ -2424,7 +2448,8 @@ class LessonViewSet(viewsets.ModelViewSet):
         lesson.teacher_name = teacher.name
         lesson.status = "scheduled"
         lesson.save()
-        link_admission_teacher(reg_owner(lesson.student_code), teacher)
+        linked_admission = lesson.admission or reg_owner(lesson.student_code)
+        link_admission_teacher(linked_admission, teacher)
         notify(teacher, "lesson", "Class confirmed for you: %s on %s."
                % (lesson.course, lesson.starts_at))
         if lesson.student_uid:
@@ -2938,6 +2963,8 @@ class CertViewSet(viewsets.ModelViewSet):
         adm = reg_owner(code)
         if not adm:
             return Response({"error": "bad_student"}, status=400)
+        if request.user.role == "teacher" and code not in teacher_student_codes(request.user):
+            return Response({"error": "forbidden_student"}, status=403)
         c = Cert.objects.create(
             user=adm.user, student_code=code, student_name=adm.user.name,
             course=str(request.data.get("course") or "")[:60] or adm.course,
