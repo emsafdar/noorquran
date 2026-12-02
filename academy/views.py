@@ -3190,8 +3190,11 @@ class QuizViewSet(viewsets.ModelViewSet):
         # Parent accounts are result viewers only: expose only quizzes for
         # which one of their linked children already has a marked attempt.
         if u.role == "parent":
+            child_codes = Admission.objects.filter(
+                Q(parent=u) | Q(user__parent=u) | Q(email=u.email)
+            ).values_list("code", flat=True)
             marked_quiz_ids = Attempt.objects.filter(
-                user__parent=u
+                Q(user__parent=u) | Q(student_code__in=child_codes)
             ).values_list("quiz_id", flat=True)
             qs = qs.filter(id__in=marked_quiz_ids)
         courses = quiz_courses_for(u)
@@ -3350,7 +3353,10 @@ class AttemptViewSet(viewsets.ReadOnlyModelViewSet):
             return qs[:100]
         if teacher_codes:
             return qs.filter(student_code__in=teacher_codes)[:100]
-        return qs.filter(Q(user=u) | Q(user__parent=u))[:50]
+        child_codes = Admission.objects.filter(
+            Q(parent=u) | Q(user__parent=u) | Q(email=u.email)
+        ).values_list("code", flat=True)
+        return qs.filter(Q(user=u) | Q(user__parent=u) | Q(student_code__in=child_codes))[:50]
 
     def list(self, request, *args, **kwargs):
         return Response({"ok": True, "attempts": AttemptSerializer(self.get_queryset(), many=True).data})
