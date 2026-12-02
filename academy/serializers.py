@@ -745,7 +745,7 @@ class LessonSerializer(serializers.ModelSerializer):
             visible_codes = self.context.get("visible_student_codes")
             if visible_codes is None:
                 visible_codes = set(Admission.objects.filter(
-                    Q(user=user) | Q(parent=user) | Q(email=user.email)
+                    Q(user=user) | Q(parent=user) | Q(user__parent=user) | Q(email=user.email)
                 ).values_list("code", flat=True))
             attended = {code: value for code, value in attended.items()
                         if code in visible_codes}
