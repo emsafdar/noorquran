@@ -1,4 +1,6 @@
 """API endpoints mirroring the previous server's RPCs (same rules, same shapes)."""
+import hmac
+import os
 import secrets
 from datetime import datetime, timedelta, timezone as dt_timezone
 
@@ -78,6 +80,7 @@ from .serializers import (
     UserSerializer,
 )
 from . import package_policy as policy
+from .lifecycle import advance_lesson_lifecycle
 from .views_auth import (
     apply_teacher_profile_change,
     current_teacher_profile_values,
@@ -2425,6 +2428,20 @@ class ClassRequestViewSet(viewsets.ModelViewSet):
         return Response({"ok": True})
 
 
+class LessonLifecycleCronView(APIView):
+    """Vercel Cron endpoint: advance scheduled classes every minute."""
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        expected = os.environ.get("CRON_SECRET", "").strip()
+        supplied = request.headers.get("Authorization", "")
+        if not expected or not hmac.compare_digest(supplied, "Bearer " + expected):
+            return Response({"error": "unauthorized"}, status=401)
+        result = advance_lesson_lifecycle()
+        return Response({"ok": True, **result})
+
+
 def lesson_editable(lesson):
     """No edits/deletes once a class has opened (or finished)."""
     if lesson.status not in ("scheduled", "requested"):
@@ -2486,13 +2503,6 @@ class LessonViewSet(viewsets.ModelViewSet):
         if self.action != "list":
             return qs
         u = self.request.user
-        # lazy auto-end
-        now = timezone.now()
-        # A live lesson must not be auto-ended: the teacher still owes its
-        # progress report and homework. Only stale, never-started bookings expire.
-        Lesson.objects.filter(
-            status="scheduled",
-            starts_at__lt=now - timedelta(minutes=120)).update(status="ended")
         try:
             frm = int(self.request.query_params.get("from", 0))
         except ValueError:
@@ -2538,8 +2548,9 @@ class LessonViewSet(viewsets.ModelViewSet):
             policy.apply_unpaid_enforcement()
         except Exception:
             pass
-        lessons = list(self.get_queryset())
         now = timezone.now()
+        advance_lesson_lifecycle(now)
+        lessons = list(self.get_queryset())
         live_ids = {l.id for l in lessons
                     if l.status in ("scheduled", "live") and l.starts_at
                     and now >= l.starts_at - timedelta(minutes=10)
@@ -2880,7 +2891,7 @@ class LessonViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], permission_classes=[IsTeacherOrAdmin])
     @transaction.atomic
     def end(self, request, pk=None):
-        """Close a live lesson only after its teacher submits a report and homework."""
+        """Save the teacher post-class report/homework; the clock ends the room."""
         lesson_obj = self.get_object()
         lesson = Lesson.objects.select_for_update().select_related(
             "teacher", "admission", "admission__user", "admission__parent"
@@ -2890,8 +2901,8 @@ class LessonViewSet(viewsets.ModelViewSet):
             return Response({"error": "forbidden"}, status=403)
         if me.role == "teacher" and not (lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)}):
             return Response({"error": "forbidden"}, status=403)
-        if lesson.status != "live":
-            return Response({"error": "class_not_live"}, status=400)
+        if lesson.status not in ("live", "ended"):
+            return Response({"error": "class_not_open"}, status=400)
         progress_report = str(request.data.get("progressReport") or "").strip()[:3000]
         homework_detail = str(request.data.get("homeworkDetail") or "").strip()[:2000]
         teacher_remarks = str(request.data.get("teacherRemarks") or "").strip()[:2000]
@@ -3141,6 +3152,7 @@ class LessonViewSet(viewsets.ModelViewSet):
     def live_rooms(self, request):
         me = request.user
         now = timezone.now()
+        advance_lesson_lifecycle(now)
         out = []
         adm_codes = set(Admission.objects.filter(
             Q(user=me) | Q(parent=me) | Q(user__parent=me) | Q(email=me.email)).values_list("code", flat=True))
