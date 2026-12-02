@@ -2369,7 +2369,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         lesson_type = "group" if (ltype == "group" or seats > 2 or title) else "individual"
         room = str(d.get("room") or "")[:48] or None
         lesson = Lesson.objects.create(
-            title=title, lesson_type=lesson_type, course=str(d.get("course") or "")[:60],
+            title=title, lesson_type=lesson_type, course=course_name,
             teacher=teacher, teacher_name=teacher_name, student_code=student_code,
             student_uid=student_uid, roster=[], room=room or "class-temp",
             seats=seats, starts_at=from_ms(start_ms), duration_min=dur,
