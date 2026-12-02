@@ -1534,6 +1534,25 @@ class TeacherLinkedStudentScopeTests(TestCase):
         ids = {row["id"] for row in response.json()["regs"]}
         self.assertIn(legacy_admission.code, ids)
 
+    def test_group_roster_students_are_in_teacher_scope(self):
+        group_student = make_user(
+            "scope-group-student@example.com", "student", "Group Student")
+        group_admission = Admission.objects.create(
+            user=group_student, code="NQ-SCOPE5", course="Tajweed")
+        Lesson.objects.create(
+            teacher=self.teacher, teacher_name=self.teacher.name,
+            lesson_type="group", roster=[{
+                "studentId": group_admission.code,
+                "studentUid": "u-%d" % group_student.id,
+                "name": group_student.name,
+            }],
+            starts_at=timezone.now() + timedelta(days=1), status="scheduled")
+
+        response = self.client.get("/api/admissions/")
+        self.assertEqual(response.status_code, 200)
+        ids = {row["id"] for row in response.json()["regs"]}
+        self.assertIn(group_admission.code, ids)
+
     def test_progress_read_and_write_require_a_linked_student(self):
         denied = self.client.get(
             "/api/admissions/progress_value/?code=%s" % self.unlinked.code)
