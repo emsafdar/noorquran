@@ -2901,8 +2901,8 @@ class LessonViewSet(viewsets.ModelViewSet):
             return Response({"error": "forbidden"}, status=403)
         if me.role == "teacher" and not (lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)}):
             return Response({"error": "forbidden"}, status=403)
-        if lesson.status not in ("live", "ended"):
-            return Response({"error": "class_not_open"}, status=400)
+        if lesson.status != "ended":
+            return Response({"error": "class_not_ended"}, status=400)
         progress_report = str(request.data.get("progressReport") or "").strip()[:3000]
         homework_detail = str(request.data.get("homeworkDetail") or "").strip()[:2000]
         teacher_remarks = str(request.data.get("teacherRemarks") or "").strip()[:2000]
