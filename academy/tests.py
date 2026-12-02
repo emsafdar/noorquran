@@ -953,6 +953,25 @@ class LessonPermissionTests(TestCase):
         self.assertEqual(self.client.post("/api/lessons/%d/cancel/" % own.pk).status_code, 403)
 
 
+    def test_parent_cannot_join_group_class_for_different_course(self):
+        other_student = make_user("group-other@example.com", "student", "Other Child",
+                                   parent=self.parent)
+        other_admission = Admission.objects.create(
+            user=other_student, parent=self.parent, code="NQ-GROUPOTHER",
+            course="Tajweed")
+        group = self.make_lesson()
+        group.lesson_type = "group"
+        group.seats = 5
+        group.save(update_fields=["lesson_type", "seats"])
+        self.client.force_authenticate(self.parent)
+        response = self.client.post(
+            "/api/lessons/%d/join_group/" % group.pk,
+            {"studentId": other_admission.code}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "course_mismatch")
+        group.refresh_from_db()
+        self.assertEqual(group.roster, [])
+
     def test_attendance_role_is_derived_from_token_not_request_body(self):
         lesson = self.make_lesson(when=timezone.now())
         Invoice.objects.create(
