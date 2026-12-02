@@ -219,6 +219,10 @@ class ClassroomConsumer(AsyncJsonWebsocketConsumer):
                                   "name": event.get("name"),
                                   "role": event.get("role")})
         else:
+            if ev == "sync" and self.user.role == "parent":
+                sender_info = ROOMS.get(self.group, {}).get(event.get("sender"))
+                if sender_info and sender_info.get("accountRole") != "teacher":
+                    return
             msg = {"kind": ev}
             msg.update(event.get("data") or {})
             await self.send_json(msg)
