@@ -571,19 +571,22 @@ class FamilySignupView(APIView):
                     return Response({"error": "bad_package"}, status=400)
             # Keep the parent and all child records as one signup operation.
             # A failed child setup must never leave a half-created family.
-            with transaction.atomic():
-                parent = User.objects.create_user(
-                    email=pemail, password=password, name=pname,
-                    phone=(request.data.get("phone") or "")[:30], role="parent")
-                made = []
-                for kid in kids:
-                    child = self._make_child(parent, kid, password)
-                    if child.get("error"):
-                        raise ValueError(child["error"])
-                    made.append(child)
-                token, _ = Token.objects.get_or_create(user=parent)
-                payload = {"ok": True, "token": token.key, "user": UserSerializer(parent).data,
-                           "students": made}
+            try:
+                with transaction.atomic():
+                    parent = User.objects.create_user(
+                        email=pemail, password=password, name=pname,
+                        phone=(request.data.get("phone") or "")[:30], role="parent")
+                    made = []
+                    for kid in kids:
+                        child = self._make_child(parent, kid, password)
+                        if child.get("error"):
+                            raise ValueError(child["error"])
+                        made.append(child)
+                    token, _ = Token.objects.get_or_create(user=parent)
+                    payload = {"ok": True, "token": token.key, "user": UserSerializer(parent).data,
+                               "students": made}
+            except ValueError as exc:
+                return Response({"error": str(exc)}, status=400)
             return Response(payload)
         name = (request.data.get("name") or "").strip()
         email = (request.data.get("email") or "").strip().lower()
