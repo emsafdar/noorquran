@@ -2873,6 +2873,44 @@ class LessonViewSet(viewsets.ModelViewSet):
         return Response({"ok": True, "cancelled": cancelled_ids,
                          "series": bool(staff and cr)})
 
+    @action(detail=True, methods=["post"], permission_classes=[IsTeacherOrAdmin])
+    @transaction.atomic
+    def end(self, request, pk=None):
+        """Close a live lesson only after its teacher submits a report and homework."""
+        lesson = Lesson.objects.select_for_update().select_related("teacher", "admission", "admission__user", "admission__parent").get(pk=pk)
+        me = request.user
+        if me.role == "teacher" and not (lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)}):
+            return Response({"error": "forbidden"}, status=403)
+        if lesson.status != "live":
+            return Response({"error": "class_not_live"}, status=400)
+        progress_report = str(request.data.get("progressReport") or "").strip()[:3000]
+        homework_detail = str(request.data.get("homeworkDetail") or "").strip()[:2000]
+        teacher_remarks = str(request.data.get("teacherRemarks") or "").strip()[:2000]
+        if not progress_report:
+            return Response({"error": "progress_report_required"}, status=400)
+        if not homework_detail:
+            return Response({"error": "homework_required"}, status=400)
+        codes = []
+        if lesson.student_code: codes.append(lesson.student_code)
+        if lesson.admission_id: codes.append(lesson.admission.code)
+        codes.extend(str(entry.get("studentId") or "").strip() for entry in (lesson.roster or []) if isinstance(entry, dict))
+        codes = list(dict.fromkeys(code for code in codes if code))
+        if not codes:
+            return Response({"error": "class_has_no_students"}, status=400)
+        lesson.progress_report = progress_report
+        lesson.homework_detail = homework_detail
+        lesson.teacher_remarks = teacher_remarks
+        lesson.status = "ended"
+        lesson.save(update_fields=["progress_report", "homework_detail", "teacher_remarks", "status"])
+        for code in codes:
+            adm = reg_owner(code)
+            if not adm: continue
+            Assignment.objects.create(student_code=code, title=("Class homework: " + (lesson.course or "Quran lesson"))[:200], desc=homework_detail, status="assigned", by=me.name or "Teacher")
+            message = "New homework: %s" % (lesson.course or "Quran lesson")
+            if adm.user_id: notify(adm.user, "homework", message)
+            if adm.parent_id and adm.parent_id != adm.user_id: notify(adm.parent, "homework", message)
+        return Response({"ok": True, "lesson": LessonSerializer(lesson, context={"request": request}).data, "homeworkCreatedFor": codes})
+
     @action(detail=True, methods=["post"])
     @transaction.atomic
     def join_group(self, request, pk=None):
@@ -3097,14 +3135,21 @@ class LessonViewSet(viewsets.ModelViewSet):
             if not show and me.role == "parent" and me.email and lesson.student_code:
                 adm = reg_owner(lesson.student_code)
                 show = bool(adm and adm.email == me.email)
+            if me.role == "admin" or me.is_staff:
+                show = show and lesson.status == "live"
             if not show:
                 continue
             names = " ".join(s.get("name") or s.get("studentId", "") for s in (lesson.roster or []))
+            if not names and lesson.admission_id and lesson.admission.user_id:
+                names = lesson.admission.user.name
+            elif not names and lesson.student_uid:
+                names = User.objects.filter(pk=lesson.student_uid).values_list("name", flat=True).first() or ""
             short = lesson.room[6:] if lesson.room.startswith("class:") else lesson.room
             out.append({"room": "class:" + short, "short": short, "course": lesson.course or "",
-                        "teacher": lesson.teacher_name or "",
-                        "student": names, "since": ms_dt(lesson.starts_at),
-                        "members": [], "auto": True})
+                        "teacher": lesson.teacher_name or "", "student": names,
+                        "studentId": lesson.student_code or (lesson.admission.code if lesson.admission_id else ""),
+                        "lessonId": "L-%d" % lesson.id, "status": lesson.status,
+                        "since": ms_dt(lesson.starts_at), "members": [], "auto": True})
             if len(out) >= 50:
                 break
         out.sort(key=lambda x: x["since"])
@@ -3297,6 +3342,15 @@ class AttemptViewSet(viewsets.ReadOnlyModelViewSet):
     def list(self, request, *args, **kwargs):
         return Response({"ok": True, "attempts": AttemptSerializer(self.get_queryset(), many=True).data})
 
+    @action(detail=True, methods=["post"], permission_classes=[IsTeacherOrAdmin])
+    def remark(self, request, pk=None):
+        attempt = self.get_object()
+        if request.user.role == "teacher" and attempt.student_code not in teacher_student_codes(request.user):
+            return Response({"error": "forbidden_student"}, status=403)
+        attempt.remarks = str(request.data.get("remarks") or "").strip()[:1000]
+        attempt.save(update_fields=["remarks"])
+        return Response({"ok": True, "remarks": attempt.remarks})
+
 
 class AssignmentViewSet(viewsets.ModelViewSet):
     queryset = Assignment.objects.all().order_by("-created_at")
@@ -3360,6 +3414,8 @@ class AssignmentViewSet(viewsets.ModelViewSet):
     def submit(self, request, pk=None):
         a = self.get_object()
         me = request.user
+        if me.role == "parent":
+            return Response({"error": "parents_cannot_submit_homework"}, status=403)
         if not owns_reg(me, a.student_code) and me.role != "admin":
             return Response({"error": "forbidden"}, status=403)
         a.work = str(request.data.get("work") or "")[:2000]
