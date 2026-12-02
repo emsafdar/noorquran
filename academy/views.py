@@ -1282,6 +1282,8 @@ class AdmissionViewSet(viewsets.ModelViewSet):
         teacher = resolve_teacher(d.get("teacher"))
         if str(d.get("teacher") or "").strip() and not teacher:
             return Response({"error": "bad_teacher"}, status=400)
+        if teacher and not teacher_matches_course(teacher, course):
+            return Response({"error": "teacher_course_mismatch"}, status=400)
         wanted_pkg = d.get("packageId") or d.get("package")
         pkg = resolve_package(wanted_pkg)
         if wanted_pkg not in (None, "") and not pkg:
