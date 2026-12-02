@@ -169,15 +169,26 @@ def owns_reg(user, code):
     return False
 
 
+def teacher_name_aliases(user):
+    """Current and legacy display names for a teacher account."""
+    names = {str(getattr(user, "name", "") or "").strip()}
+    try:
+        profile = user.profile
+        if profile.name:
+            names.add(str(profile.name).strip())
+        display = profile.display_name()
+        if display:
+            names.add(str(display).strip())
+    except Exception:
+        pass
+    return {name for name in names if name}
+
+
 def teacher_student_codes(user):
     """Student codes a teacher may see: assigned admissions plus lesson history."""
     if not user or getattr(user, "role", None) != "teacher":
         return set()
-    names = {user.name}
-    try:
-        names.add(user.profile.display_name())
-    except Exception:
-        pass
+    names = teacher_name_aliases(user)
     codes = set(Admission.objects.filter(teacher__in=names).values_list("code", flat=True))
     lesson_scope = Q(teacher=user)
     for name in names:
@@ -2244,7 +2255,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         if self.action in ("update", "partial_update", "destroy"):
             me = self.request.user
             owns = (me.role == "admin" or me.is_staff or
-                    lesson.teacher_id == me.id or lesson.teacher_name == me.name)
+                    lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)})
             if not owns:
                 raise PermissionDenied("Only the assigned teacher or an admin can change a class.")
             if not lesson_editable(lesson):
@@ -2256,7 +2267,7 @@ class LessonViewSet(viewsets.ModelViewSet):
                 adm_codes = set(Admission.objects.filter(
                     Q(user=me) | Q(parent=me) | Q(email=me.email)
                 ).values_list("code", flat=True))
-                mine = (me.role == "teacher" and (lesson.teacher_id == me.id or lesson.teacher_name == me.name)) \
+                mine = (me.role == "teacher" and (lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)})) \
                     or lesson.student_uid == me.id \
                     or (lesson.admission_id and (
                         lesson.admission.user_id == me.id or lesson.admission.parent_id == me.id
@@ -2294,8 +2305,9 @@ class LessonViewSet(viewsets.ModelViewSet):
         adm_codes = set(Admission.objects.filter(
             Q(user=u) | Q(parent=u) | Q(email=u.email)).values_list("code", flat=True))
         out = []
+        teacher_names = {norm_text(n) for n in teacher_name_aliases(u)} if u.role == "teacher" else set()
         for lesson in qs[:400]:
-            if u.role == "teacher" and (lesson.teacher_id == u.id or lesson.teacher_name == u.name):
+            if u.role == "teacher" and (lesson.teacher_id == u.id or norm_text(lesson.teacher_name) in teacher_names):
                 out.append(lesson)
             elif lesson.student_uid == u.id or (
                     lesson.admission_id and (
@@ -2492,7 +2504,7 @@ class LessonViewSet(viewsets.ModelViewSet):
             if lesson.teacher_id:
                 if lesson.teacher_id != me.id:
                     return Response({"error": "forbidden"}, status=403)
-            elif lesson.teacher_name and lesson.teacher_name.casefold() != me.name.casefold():
+            elif lesson.teacher_name and norm_text(lesson.teacher_name) not in {norm_text(n) for n in teacher_name_aliases(me)}:
                 return Response({"error": "forbidden"}, status=403)
             if not teacher_matches_course(me, lesson.course):
                 return Response({"error": "course_mismatch"}, status=403)
@@ -2547,7 +2559,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         lesson = self.get_object()
         me = request.user
         staff = me.role == "admin" or me.is_staff
-        is_own_teacher = me.role == "teacher" and (lesson.teacher_id == me.id or lesson.teacher_name == me.name)
+        is_own_teacher = me.role == "teacher" and (lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)})
         is_own_student = lesson.student_uid == me.id
         if not (staff or is_own_teacher or is_own_student):
             return Response({"error": "forbidden"}, status=403)
@@ -2655,7 +2667,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         entry = roster[idx]
         staff = (me.role == "admin" or
                  (me.role == "teacher" and
-                  (lesson.teacher_id == me.id or lesson.teacher_name == me.name)))
+                  (lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)})))
         if not (owns_reg(me, student_code) or entry.get("studentUid") == ("u-%d" % me.id) or staff):
             return Response({"error": "forbidden"}, status=403)
         roster.pop(idx)
@@ -2712,7 +2724,8 @@ class LessonViewSet(viewsets.ModelViewSet):
         lesson_codes.discard(None)
         in_lesson = bool(my_codes & lesson_codes)
         is_lesson_teacher = teacher and (
-            matched.teacher_id == me.id or matched.teacher_name == me.name)
+            matched.teacher_id == me.id or
+            norm_text(matched.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)})
 
         # Never trust the role supplied by the browser. Derive it from the
         # authenticated account and the matched lesson membership.
@@ -2777,7 +2790,7 @@ class LessonViewSet(viewsets.ModelViewSet):
                 continue
             show = (me.role == "admin" or me.is_staff or
                     (me.role == "teacher" and
-                     (lesson.teacher_id == me.id or lesson.teacher_name == me.name)) or
+                     (lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)})) or
                     lesson.student_uid == me.id or
                     (lesson.admission_id and (
                         lesson.admission.user_id == me.id or lesson.admission.parent_id == me.id
