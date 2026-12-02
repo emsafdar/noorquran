@@ -172,6 +172,7 @@ def parent_observer_student_uid(parent, lesson, student_code):
     admission = Admission.objects.select_related("user").filter(code=code).first()
     if not admission or not (
             admission.parent_id == parent.id or
+            admission.user_id == parent.id or
             getattr(admission.user, "parent_id", None) == parent.id):
         return None
     lesson_codes = {str(lesson.student_code or "")}
