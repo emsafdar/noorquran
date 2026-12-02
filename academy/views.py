@@ -3494,10 +3494,14 @@ class CertViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=["get"])
     def mine(self, request):
         codes = set(Admission.objects.filter(
-            Q(user=request.user) | Q(parent=request.user) | Q(email=request.user.email)
+            Q(user=request.user) | Q(parent=request.user) |
+            Q(user__parent=request.user) | Q(email=request.user.email)
         ).values_list("code", flat=True))
+        # A parent sees only certificates/results belonging to their linked children.
+        # A student sees only records attached to their own account or admission code.
         qs = Cert.objects.filter(
-            Q(user=request.user) | Q(student_code__in=codes)
+            Q(user=request.user) | Q(user__parent=request.user) |
+            Q(student_code__in=codes)
         ).order_by("-created_at").distinct()
         return Response({"ok": True, "certs": CertSerializer(qs[:100], many=True).data})
 
