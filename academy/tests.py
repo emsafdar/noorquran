@@ -15,7 +15,7 @@ from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
 from .models import (
-    AccountRequest, Admission, Attempt, Booking, Cert, ClassRequest, ClassSlot, Course, Invoice,
+    AccountRequest, Admission, Assignment, Attempt, Booking, Cert, ClassRequest, ClassSlot, Course, Invoice,
     Lesson, Material, Notification, Package, PackageSlot, Quiz, Review, TeacherInterest, TeacherProfile,
     TeacherProfileChange, User,
 )
