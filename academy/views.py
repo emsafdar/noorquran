@@ -2592,7 +2592,6 @@ class LessonViewSet(viewsets.ModelViewSet):
     def mark_attendance(self, request):
         d = request.data
         room = str(d.get("room") or "")[:64]
-        role = str(d.get("role") or "student")[:16]
         if not room:
             return Response({"error": "missing_room"}, status=400)
         now = timezone.now()
@@ -2638,12 +2637,18 @@ class LessonViewSet(viewsets.ModelViewSet):
         is_lesson_teacher = teacher and (
             matched.teacher_id == me.id or matched.teacher_name == me.name)
 
-        if role == "teacher":
-            if not (staff or is_lesson_teacher):
+        # Never trust the role supplied by the browser. Derive it from the
+        # authenticated account and the matched lesson membership.
+        if staff:
+            role = "observer"
+        elif teacher:
+            if not is_lesson_teacher:
                 return Response({"error": "forbidden"}, status=403)
-        elif role != "observer":
-            if not (staff or is_lesson_teacher or in_lesson):
+            role = "teacher"
+        else:
+            if not in_lesson:
                 return Response({"error": "forbidden"}, status=403)
+            role = "student"
         # Payment gate: student/parent cannot mark attendance/join until fee paid.
         if role != "observer" and not (staff or is_lesson_teacher) and in_lesson:
             unpaid_q = Invoice.objects.filter(status__in=("unpaid", "pending_cash")).filter(
