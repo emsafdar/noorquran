@@ -2257,7 +2257,10 @@ class LessonViewSet(viewsets.ModelViewSet):
         if self.action in ("update", "partial_update", "destroy"):
             me = self.request.user
             owns = (me.role == "admin" or me.is_staff or
-                    lesson.teacher_id == me.id or norm_text(lesson.teacher_name) in {norm_text(n) for n in teacher_name_aliases(me)})
+                    (me.role == "teacher" and (
+                        lesson.teacher_id == me.id or
+                        norm_text(lesson.teacher_name) in {
+                            norm_text(n) for n in teacher_name_aliases(me)})))
             if not owns:
                 raise PermissionDenied("Only the assigned teacher or an admin can change a class.")
             if not lesson_editable(lesson):
