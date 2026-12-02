@@ -4071,7 +4071,8 @@ class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
         # start. The normal notification poll delivers it to the header bell.
         now = timezone.now()
         upcoming = Lesson.objects.filter(
-            status="scheduled", starts_at__gt=now,
+            status__in=("scheduled", "live"),
+            starts_at__gte=now - timedelta(minutes=5),
             starts_at__lte=now + timedelta(minutes=5)
         ).select_related("teacher", "admission", "admission__user", "admission__parent")[:100]
         for lesson in upcoming:
@@ -4099,8 +4100,9 @@ class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
                 label = lesson.course or "Quran class"
                 child_names = ", ".join(a.user.name for a in admissions if a.user_id)
                 child_suffix = (" for " + child_names) if child_names and request.user.role != "teacher" else ""
-                reminder = "Class in 5 minutes: %s with %s%s. Open Classroom to join or observe." % (
-                    label, lesson.teacher_name or "your teacher", child_suffix)
+                timing = "Class time is now" if lesson.status == "live" or lesson.starts_at <= now else "Class in 5 minutes"
+                reminder = "%s: %s with %s%s. Open Classroom to join or observe." % (
+                    timing, label, lesson.teacher_name or "your teacher", child_suffix)
                 if not Notification.objects.filter(
                     user=request.user, kind="class_reminder", text=reminder
                 ).exists():
