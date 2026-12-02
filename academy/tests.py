@@ -1291,17 +1291,15 @@ class LessonPermissionTests(TestCase):
         visible = {row["id"] for row in response.json()["lessons"]}
         self.assertTrue(all("L-%d" % lesson.id in visible for lesson in lessons))
 
-    def test_parent_selects_the_correct_child_for_group_attendance(self):
+    def test_parent_observes_group_without_marking_attendance_for_a_child(self):
         child_one = make_user("attend-child-one@example.com", "student",
                               "Child One", parent=self.parent)
         child_two = make_user("attend-child-two@example.com", "student",
                               "Child Two", parent=self.parent)
-        adm_one = Admission.objects.create(
-            user=child_one, parent=self.parent, code="NQ-ATTEND1",
-            course=self.course.name)
-        adm_two = Admission.objects.create(
-            user=child_two, parent=self.parent, code="NQ-ATTEND2",
-            course=self.course.name)
+        adm_one = Admission.objects.create(user=child_one, parent=self.parent,
+            code="NQ-ATTEND1", course=self.course.name)
+        adm_two = Admission.objects.create(user=child_two, parent=self.parent,
+            code="NQ-ATTEND2", course=self.course.name)
         lesson = Lesson.objects.create(
             lesson_type="group", teacher=self.teacher, teacher_name=self.teacher.name,
             course=self.course.name, roster=[
@@ -1310,10 +1308,16 @@ class LessonPermissionTests(TestCase):
             ], starts_at=timezone.now(), duration_min=30,
             status="scheduled", room="class-group-attendance-selection")
         self.client.force_authenticate(self.parent)
-        response = self.client.post("/api/lessons/mark_attendance/", {
-            "room": lesson.room, "studentId": adm_two.code,
-        }, format="json")
-        self.assertEqual(response.status_code, 200)
+        observed = self.client.post("/api/lessons/mark_attendance/",
+            {"room": lesson.room, "studentId": adm_two.code}, format="json")
+        self.assertEqual(observed.status_code, 200)
+        lesson.refresh_from_db()
+        self.assertEqual(lesson.attended, {})
+        student_client = APIClient()
+        student_client.force_authenticate(child_two)
+        joined = student_client.post("/api/lessons/mark_attendance/",
+            {"room": lesson.room}, format="json")
+        self.assertEqual(joined.status_code, 200)
         lesson.refresh_from_db()
         self.assertEqual(lesson.attended, {adm_two.code: 1})
         adm_one.refresh_from_db()
@@ -1342,8 +1346,8 @@ class LessonPermissionTests(TestCase):
         self.client.force_authenticate(self.parent)
         response = self.client.post("/api/lessons/mark_attendance/",
                                     {"room": lesson.room}, format="json")
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["error"], "student_selection_required")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["matched"])
         lesson.refresh_from_db()
         self.assertEqual(lesson.attended, {})
 
@@ -1385,10 +1389,10 @@ class LessonPermissionTests(TestCase):
             student_code=adm_one.code, student_uid=child_one.id,
             starts_at=timezone.now(), duration_min=30,
             status="scheduled", room="class-multi-child")
-        self.client.force_authenticate(self.parent)
-
-        allowed = self.client.post("/api/lessons/mark_attendance/", {
-            "room": lesson.room, "role": "observer",
+        student_client = APIClient()
+        student_client.force_authenticate(child_one)
+        allowed = student_client.post("/api/lessons/mark_attendance/", {
+            "room": lesson.room,
         }, format="json")
         self.assertEqual(allowed.status_code, 200)
         self.assertTrue(allowed.json()["matched"])
@@ -1396,8 +1400,8 @@ class LessonPermissionTests(TestCase):
         Invoice.objects.create(
             student=child_one, student_code=adm_one.code,
             title="Child one fee", amount=20, status="unpaid")
-        blocked = self.client.post("/api/lessons/mark_attendance/", {
-            "room": lesson.room, "role": "observer",
+        blocked = student_client.post("/api/lessons/mark_attendance/", {
+            "room": lesson.room,
         }, format="json")
         self.assertEqual(blocked.status_code, 402)
         self.assertEqual(blocked.json()["error"], "payment_required")
@@ -1416,9 +1420,13 @@ class LessonPermissionTests(TestCase):
 
         self.client.force_authenticate(self.parent)
         spoofed = self.client.post("/api/lessons/mark_attendance/", {
-            "room": lesson.room, "role": "observer",
+            "room": lesson.room, "role": "teacher",
         }, format="json")
-        self.assertEqual(spoofed.status_code, 402)
+        self.assertEqual(spoofed.status_code, 200)
+        self.assertTrue(spoofed.json()["matched"])
+        self.assertFalse(user_can_join_lesson(self.parent, lesson))
+        lesson.refresh_from_db()
+        self.assertEqual(lesson.attended, {})
 
 
     def test_legacy_teacher_name_keeps_existing_lessons_accessible_after_rename(self):
@@ -2454,8 +2462,8 @@ class TeacherLinkedStudentScopeTests(TestCase):
         response = self.client.post("/api/admissions/update_progress/", {
             "studentId": self.linked.code, "attendance": "not-a-number",
         }, format="json")
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["error"], "bad_attendance")
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["error"], "attendance_is_automatic")
 
     def test_parent_sees_and_can_join_lesson_linked_only_by_admission_fk(self):
         lesson = Lesson.objects.create(
@@ -2479,6 +2487,13 @@ class TeacherLinkedStudentScopeTests(TestCase):
             "room": lesson.room, "role": "teacher",
         }, format="json")
         self.assertEqual(attendance.status_code, 200)
+        self.linked_by_admission.refresh_from_db()
+        self.assertEqual(self.linked_by_admission.attendance, 0)
+        student_client = APIClient()
+        student_client.force_authenticate(self.student)
+        joined = student_client.post("/api/lessons/mark_attendance/",
+            {"room": lesson.room}, format="json")
+        self.assertEqual(joined.status_code, 200)
         self.linked_by_admission.refresh_from_db()
         self.assertEqual(self.linked_by_admission.attendance, 1)
 
