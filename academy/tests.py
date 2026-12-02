@@ -1059,6 +1059,90 @@ class LessonPermissionTests(TestCase):
         res = self.client.delete("/api/lessons/%d/" % lesson.pk)
         self.assertEqual(res.status_code, 204)
 
+    def test_cancelled_lesson_cannot_be_confirmed_again(self):
+        lesson = self.make_lesson(status="cancelled")
+        self.client.force_authenticate(self.admin)
+        response = self.client.post("/api/lessons/%d/confirm/" % lesson.pk, {}, format="json")
+        self.assertEqual(response.status_code, 400)
+        lesson.refresh_from_db()
+        self.assertEqual(lesson.status, "cancelled")
+
+    def test_confirm_rejects_teacher_with_overlapping_class(self):
+        requested = self.make_lesson(status="requested", teacher=None)
+        requested.teacher_name = ""
+        requested.save(update_fields=["teacher_name"])
+        existing = self.make_lesson(status="scheduled", teacher=self.teacher)
+        existing.starts_at = requested.starts_at + timedelta(minutes=10)
+        existing.save(update_fields=["starts_at"])
+        self.client.force_authenticate(self.admin)
+        response = self.client.post("/api/lessons/%d/confirm/" % requested.pk,
+                                    {"teacher": self.teacher.name}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "teacher_busy")
+        requested.refresh_from_db()
+        self.assertEqual(requested.status, "requested")
+
+    def test_group_enrollment_closes_before_class_starts(self):
+        group = self.make_lesson()
+        group.lesson_type = "group"
+        group.seats = 5
+        group.starts_at = timezone.now() + timedelta(minutes=5)
+        group.save(update_fields=["lesson_type", "seats", "starts_at"])
+        self.client.force_authenticate(self.parent)
+        response = self.client.post("/api/lessons/%d/join_group/" % group.pk,
+                                    {"studentId": self.adm.code}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "not_open")
+        group.refresh_from_db()
+        self.assertEqual(group.roster, [])
+
+    def test_group_member_cannot_leave_after_class_opens(self):
+        group = self.make_lesson()
+        group.lesson_type = "group"
+        group.seats = 5
+        group.roster = [{"studentId": self.adm.code, "studentUid": "u-%d" % self.parent.id}]
+        group.starts_at = timezone.now() + timedelta(minutes=5)
+        group.save(update_fields=["lesson_type", "seats", "roster", "starts_at"])
+        self.client.force_authenticate(self.parent)
+        response = self.client.post("/api/lessons/%d/leave_group/" % group.pk,
+                                    {"studentId": self.adm.code}, format="json")
+        self.assertEqual(response.status_code, 400)
+        group.refresh_from_db()
+        self.assertEqual(len(group.roster), 1)
+
+    def test_group_cancellation_notifies_each_enrolled_family(self):
+        child = make_user("group-cancel-child@example.com", "student",
+                          "Group Child", parent=self.parent)
+        child_adm = Admission.objects.create(
+            user=child, parent=self.parent, code="NQ-GCANCEL", course=self.course.name)
+        group = self.make_lesson()
+        group.lesson_type = "group"
+        group.student_code = ""
+        group.student_uid = None
+        group.roster = [{"studentId": child_adm.code,
+                         "studentUid": "u-%d" % child.id, "name": child.name}]
+        group.save(update_fields=["lesson_type", "student_code", "student_uid", "roster"])
+        self.client.force_authenticate(self.admin)
+        response = self.client.post("/api/lessons/%d/cancel/" % group.pk, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(Notification.objects.filter(
+            user=child, kind="lesson", text__contains="cancelled").exists())
+        self.assertTrue(Notification.objects.filter(
+            user=self.parent, kind="lesson", text__contains="cancelled").exists())
+
+    def test_attendance_is_counted_only_once_per_lesson_and_student(self):
+        lesson = self.make_lesson(when=timezone.now())
+        lesson.student_uid = self.parent.id
+        lesson.save(update_fields=["student_uid"])
+        self.client.force_authenticate(self.parent)
+        payload = {"room": lesson.room}
+        first = self.client.post("/api/lessons/mark_attendance/", payload, format="json")
+        second = self.client.post("/api/lessons/mark_attendance/", payload, format="json")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.adm.refresh_from_db()
+        self.assertEqual(self.adm.attendance, 1)
+
     def test_open_lesson_cannot_be_edited_or_deleted(self):
         lesson = self.make_lesson(status="live", when=timezone.now())
         self.client.force_authenticate(self.teacher)
