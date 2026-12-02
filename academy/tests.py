@@ -369,6 +369,24 @@ class StudentOnboardingTests(TestCase):
         self.assertEqual(lesson.status, "scheduled")
 
 
+    def test_teacher_request_lesson_uses_student_identity_and_notifies_family(self):
+        self.adm.teacher = self.teacher.name
+        self.adm.save(update_fields=["teacher"])
+        teacher_client = APIClient()
+        teacher_client.force_authenticate(self.teacher)
+        res = teacher_client.post("/api/lessons/request_lesson/", {
+            "studentId": self.adm.code, "course": self.course.name,
+            "startTs": self.start, "durMin": 30,
+        }, format="json")
+        self.assertEqual(res.status_code, 201)
+        lesson = Lesson.objects.get(student_code=self.adm.code)
+        self.assertEqual(lesson.student_uid, self.student.id)
+        self.assertTrue(Notification.objects.filter(
+            user=self.student, kind="lesson").exists())
+        self.assertTrue(Notification.objects.filter(
+            user=self.parent, kind="lesson").exists())
+
+
 class SignupPackageFlowTests(TestCase):
     def setUp(self):
         cache.clear()
