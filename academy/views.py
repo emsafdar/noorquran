@@ -3129,6 +3129,13 @@ class QuizViewSet(viewsets.ModelViewSet):
         teacher = u.role == "teacher"
         if not (staff or teacher):
             qs = qs.filter(active=True)
+        # Parent accounts are result viewers only: expose only quizzes for
+        # which one of their linked children already has a marked attempt.
+        if u.role == "parent":
+            marked_quiz_ids = Attempt.objects.filter(
+                user__parent=u
+            ).values_list("quiz_id", flat=True)
+            qs = qs.filter(id__in=marked_quiz_ids)
         courses = quiz_courses_for(u)
         if courses is None:
             return qs
@@ -3217,6 +3224,8 @@ class QuizViewSet(viewsets.ModelViewSet):
         me = request.user
         if me.role not in ("admin", "teacher", "parent", "student"):
             return Response({"error": "forbidden"}, status=403)
+        if me.role == "parent":
+            return Response({"error": "parents_cannot_attempt_quizzes"}, status=403)
         student_code = str(request.data.get("studentId") or "")[:40]
         if student_code:
             if not owns_reg(me, student_code) and me.role != "admin":
