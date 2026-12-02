@@ -262,6 +262,36 @@ class CertificateTests(TestCase):
         client.force_authenticate(self.parent)
         res = client.get("/api/certs/")
         self.assertIn(res.status_code, (403, 404))
+    def test_teacher_can_issue_certificates_only_for_linked_students_and_courses(self):
+        teacher = make_user("cert-teacher@example.com", "teacher", "Certificate Teacher")
+        course = Course.objects.create(name="Tajweed")
+        profile = TeacherProfile.objects.create(user=teacher, active=True)
+        profile.courses.add(course)
+        linked_student = make_user("cert-linked@example.com", "student", "Linked Student")
+        linked = Admission.objects.create(
+            user=linked_student, code="NQ-CERTL", course="Tajweed", teacher=teacher.name)
+        other_student = make_user("cert-other@example.com", "student", "Other Student")
+        other = Admission.objects.create(
+            user=other_student, code="NQ-CERTO", course="Tajweed", teacher="Another Teacher")
+        client = APIClient()
+        client.force_authenticate(teacher)
+
+        allowed = client.post("/api/certs/issue/", {
+            "studentId": linked.code, "course": "Tajweed",
+        }, format="json")
+        self.assertEqual(allowed.status_code, 200)
+        self.assertTrue(Cert.objects.filter(student_code=linked.code).exists())
+
+        denied_student = client.post("/api/certs/issue/", {
+            "studentId": other.code, "course": "Tajweed",
+        }, format="json")
+        self.assertEqual(denied_student.status_code, 403)
+
+        denied_course = client.post("/api/certs/issue/", {
+            "studentId": linked.code, "course": "Other Course",
+        }, format="json")
+        self.assertEqual(denied_course.status_code, 403)
+
 
 
 class StudentOnboardingTests(TestCase):
