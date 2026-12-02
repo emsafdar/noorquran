@@ -1855,6 +1855,14 @@ class TrialBookingFlowTests(TestCase):
         self.parent_client = APIClient()
         self.parent_client.force_authenticate(self.parent)
 
+    def test_public_trial_request_requires_course(self):
+        response = self.public_client.post("/api/bookings/", {
+            "name": "Trial Parent", "phone": "+923001234567", "slot": "Evening",
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "missing_fields")
+        self.assertEqual(Booking.objects.count(), 0)
+
     def test_trial_approval_rejects_teacher_not_assigned_to_course(self):
         other = make_user("trial-other-teacher@example.com", "teacher", "Other Trial Teacher")
         TeacherProfile.objects.create(user=other, active=True)
