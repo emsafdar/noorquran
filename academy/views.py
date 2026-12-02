@@ -3120,7 +3120,7 @@ class LessonViewSet(viewsets.ModelViewSet):
         now = timezone.now()
         out = []
         adm_codes = set(Admission.objects.filter(
-            Q(user=me) | Q(parent=me) | Q(email=me.email)).values_list("code", flat=True))
+            Q(user=me) | Q(parent=me) | Q(user__parent=me) | Q(email=me.email)).values_list("code", flat=True))
         for lesson in Lesson.objects.filter(status__in=("scheduled", "live")).order_by("starts_at")[:200]:
             if not lesson.starts_at:
                 continue
@@ -3393,7 +3393,7 @@ class AssignmentViewSet(viewsets.ModelViewSet):
             scoped = qs.filter(student_code__in=teacher_student_codes(u))
         else:
             codes = set(Admission.objects.filter(
-                Q(user=u) | Q(parent=u) | Q(email=u.email)).values_list("code", flat=True))
+                Q(user=u) | Q(parent=u) | Q(user__parent=u) | Q(email=u.email)).values_list("code", flat=True))
             scoped = qs.filter(student_code__in=codes)
         return scoped[:200] if self.action == "list" else scoped
 
@@ -3551,7 +3551,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
                 Q(student_id__in=student_ids))
         else:
             admissions = Admission.objects.filter(
-                Q(user=u) | Q(parent=u) | Q(email=u.email))
+                Q(user=u) | Q(parent=u) | Q(user__parent=u) | Q(email=u.email))
             codes = admissions.values_list("code", flat=True)
             student_ids = admissions.values_list("user_id", flat=True)
             scoped = qs.filter(
