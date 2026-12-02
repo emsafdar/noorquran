@@ -3171,9 +3171,9 @@ class InvoiceViewSet(viewsets.ModelViewSet):
     lookup_url_kwarg = "pk"
 
     def get_permissions(self):
-        if self.action == "bulk":
+        if self.action in ("bulk", "pay"):
             return [IsAdmin()]
-        if self.action in ("create", "update", "partial_update", "destroy", "pay", "save"):
+        if self.action in ("create", "update", "partial_update", "destroy", "save"):
             return [IsTeacherOrAdmin()]
         return [IsAuthenticated()]
 
@@ -3364,7 +3364,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
                       % (inv.ref, inv.amount, me.name))
         return Response({"ok": True, "invoice": InvoiceSerializer(inv).data})
 
-    @action(detail=True, methods=["post"], permission_classes=[IsTeacherOrAdmin])
+    @action(detail=True, methods=["post"], permission_classes=[IsAdmin])
     def pay(self, request, pk=None):
         inv = self.get_object()
         if inv.status == "paid":
