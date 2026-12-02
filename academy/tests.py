@@ -2473,6 +2473,17 @@ class TeacherLinkedStudentScopeTests(TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json()["error"], "attendance_is_automatic")
 
+    def test_admin_live_room_monitor_lists_only_active_classes(self):
+        active = self.make_lesson(status="live", when=timezone.now())
+        scheduled = self.make_lesson(status="scheduled", when=timezone.now())
+        admin_client = APIClient()
+        admin_client.force_authenticate(self.admin)
+        response = admin_client.get("/api/lessons/live_rooms/")
+        self.assertEqual(response.status_code, 200)
+        room_ids = {row["short"] for row in response.json()["rooms"]}
+        self.assertIn(active.room, room_ids)
+        self.assertNotIn(scheduled.room, room_ids)
+
     def test_parent_sees_and_can_join_lesson_linked_only_by_admission_fk(self):
         lesson = Lesson.objects.create(
             teacher=self.teacher, admission=self.linked_by_admission,
@@ -2490,6 +2501,9 @@ class TeacherLinkedStudentScopeTests(TestCase):
         rooms = parent_client.get("/api/lessons/live_rooms/")
         self.assertEqual(rooms.status_code, 200)
         self.assertTrue(any(x["short"] == "class-admission-only" for x in rooms.json()["rooms"]))
+        child_room = next(x for x in rooms.json()["rooms"] if x["short"] == "class-admission-only")
+        self.assertEqual(child_room["students"][0]["studentId"], self.linked_by_admission.code)
+        self.assertEqual(child_room["students"][0]["name"], self.student.name)
         self.assertTrue(user_can_join_lesson(self.parent, lesson))
         attendance = parent_client.post("/api/lessons/mark_attendance/", {
             "room": lesson.room, "role": "teacher",
