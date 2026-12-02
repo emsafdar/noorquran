@@ -1593,7 +1593,46 @@ class ClassroomWebsocketTests(TransactionTestCase):
             self.assertEqual(msg["kind"], "roster")
             self.assertEqual(msg["members"][0]["role"], "student")
             self.assertEqual(msg["members"][0]["name"], "Parent")
+            self.assertNotEqual(msg["you"], "c1")
+            self.assertEqual(msg["members"][0]["id"], msg["you"])
             await comm.disconnect()
+        async_to_sync(run)()
+
+    def test_relayed_chat_sender_identity_comes_from_authenticated_user(self):
+        async def run():
+            parent = self.communicator(self.parent)
+            teacher = self.communicator(self.teacher)
+            self.assertTrue((await parent.connect())[0])
+            self.assertTrue((await teacher.connect())[0])
+
+            await parent.send_json_to({"t": "join", "room": self.room,
+                                       "clientId": "parent-spoof", "name": "Admin",
+                                       "role": "admin"})
+            parent_roster = await parent.receive_json_from()
+            self.assertEqual(parent_roster["kind"], "roster")
+
+            await teacher.send_json_to({"t": "join", "room": self.room,
+                                        "clientId": "teacher-spoof", "name": "Parent",
+                                        "role": "student"})
+            teacher_roster = await teacher.receive_json_from()
+            self.assertEqual(teacher_roster["kind"], "roster")
+
+            await teacher.send_json_to({
+                "t": "chat", "room": self.room, "fromId": "parent-spoof",
+                "fromName": "Fake Admin", "text": "Hello class",
+            })
+            received = None
+            for _ in range(4):
+                event = await parent.receive_json_from()
+                if event.get("kind") == "chat":
+                    received = event
+                    break
+            self.assertIsNotNone(received)
+            self.assertEqual(received["fromName"], "Teacher One")
+            self.assertEqual(received["fromId"], teacher_roster["you"])
+            self.assertNotEqual(received["fromId"], "teacher-spoof")
+            await parent.disconnect()
+            await teacher.disconnect()
         async_to_sync(run)()
 
     def test_unknown_room_is_rejected(self):
