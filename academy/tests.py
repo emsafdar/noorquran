@@ -1568,6 +1568,12 @@ class TeacherLinkedStudentScopeTests(TestCase):
         self.assertEqual(rooms.status_code, 200)
         self.assertTrue(any(x["short"] == "class-admission-only" for x in rooms.json()["rooms"]))
         self.assertTrue(user_can_join_lesson(self.parent, lesson))
+        attendance = parent_client.post("/api/lessons/mark_attendance/", {
+            "room": lesson.room, "role": "teacher",
+        }, format="json")
+        self.assertEqual(attendance.status_code, 200)
+        self.linked_by_admission.refresh_from_db()
+        self.assertEqual(self.linked_by_admission.attendance, 1)
 
     def test_homework_list_create_and_detail_are_teacher_scoped(self):
         from .models import Assignment
