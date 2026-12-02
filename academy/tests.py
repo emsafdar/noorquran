@@ -1514,6 +1514,21 @@ class TeacherLinkedStudentScopeTests(TestCase):
         self.assertEqual(allowed_fk.status_code, 200)
         self.assertEqual(denied.status_code, 404)
 
+    def test_legacy_teacher_name_linked_lesson_keeps_student_in_roster(self):
+        legacy_student = make_user(
+            "scope-legacy-student@example.com", "student", "Legacy Linked Student")
+        legacy_admission = Admission.objects.create(
+            user=legacy_student, code="NQ-SCOPE4", course="Tajweed")
+        Lesson.objects.create(
+            teacher=None, teacher_name=self.teacher.name,
+            student_code=legacy_admission.code, student_uid=legacy_student.id,
+            starts_at=timezone.now() + timedelta(days=1), status="scheduled")
+
+        response = self.client.get("/api/admissions/")
+        self.assertEqual(response.status_code, 200)
+        ids = {row["id"] for row in response.json()["regs"]}
+        self.assertIn(legacy_admission.code, ids)
+
     def test_progress_read_and_write_require_a_linked_student(self):
         denied = self.client.get(
             "/api/admissions/progress_value/?code=%s" % self.unlinked.code)
