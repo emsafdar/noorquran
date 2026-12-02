@@ -1333,6 +1333,9 @@ class QuizPortalTests(TestCase):
 
     def test_teacher_must_choose_course_when_creating_a_quiz(self):
         teacher = make_user("quiz-create@example.com", "teacher", "Quiz Creator")
+        course = Course.objects.create(name="Tajweed")
+        profile = TeacherProfile.objects.create(user=teacher, active=True)
+        profile.courses.add(course)
         client = APIClient()
         client.force_authenticate(teacher)
         payload = {
@@ -1348,6 +1351,9 @@ class QuizPortalTests(TestCase):
 
     def test_teacher_send_releases_draft_quiz_and_notifies_course_students(self):
         teacher = make_user("quiz-sender@example.com", "teacher", "Quiz Sender")
+        course = Course.objects.create(name="Tajweed")
+        profile = TeacherProfile.objects.create(user=teacher, active=True)
+        profile.courses.add(course)
         teacher_client = APIClient()
         teacher_client.force_authenticate(teacher)
         draft = Quiz.objects.create(
