@@ -1915,6 +1915,54 @@ class PackageLockAndFeeTests(TestCase):
         self.assertEqual(blocked.json()["error"], "schedule_locked")
 
 
+class AdminDashboardTests(TestCase):
+    def test_dashboard_uses_complete_database_aggregates_and_is_admin_only(self):
+        admin = make_user("dashboard-admin@example.com", "admin", "Dashboard Admin")
+        teacher = make_user("dashboard-teacher@example.com", "teacher", "Dashboard Teacher")
+        make_user("dashboard-pending-teacher@example.com", "teacher",
+                  "Pending Teacher", is_active=False)
+        student = make_user("dashboard-student@example.com", "student", "Dashboard Student")
+        TeacherProfile.objects.create(user=teacher, active=True)
+        admission = Admission.objects.create(
+            user=student, code="NQ-DASH1", course="Tajweed")
+        Invoice.objects.create(
+            student=student, student_code=admission.code,
+            title="Outstanding fee", amount=75, status="unpaid")
+        Invoice.objects.create(
+            student=student, student_code=admission.code,
+            title="Paid fee", amount=25, status="paid")
+        Payroll.objects.create(teacher=teacher, amount=100, status="pending")
+        Payroll.objects.create(teacher=teacher, amount=50, status="paid")
+        AccountRequest.objects.create(
+            name="New teacher", email="dashboard-request@example.com",
+            phone="123456789", role="teacher", status="open")
+        Lesson.objects.create(
+            teacher=teacher, student_code=admission.code, course="Tajweed",
+            starts_at=timezone.now() + timedelta(days=1), duration_min=30,
+            status="requested", room="class-dashboard-requested")
+
+        client = APIClient()
+        client.force_authenticate(admin)
+        response = client.get("/api/users/dashboard/")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["students"], 1)
+        self.assertEqual(data["activeTeachers"], 1)
+        self.assertEqual(data["pendingTeachers"], 1)
+        self.assertEqual(data["profilesNeedCourses"], 1)
+        self.assertEqual(data["openRequests"], 1)
+        self.assertEqual(data["requestedLessons"], 1)
+        self.assertEqual(data["unpaidInvoices"], 1)
+        self.assertEqual(data["unpaidInvoiceAmount"], 75)
+        self.assertEqual(data["pendingPayroll"], 1)
+        self.assertEqual(data["pendingPayrollAmount"], 100)
+        self.assertEqual(data["paidInvoiceAmount"], 25)
+        self.assertEqual(data["paidPayrollAmount"], 50)
+
+        parent = make_user("dashboard-parent@example.com", "parent", "Dashboard Parent")
+        client.force_authenticate(parent)
+        self.assertEqual(client.get("/api/users/dashboard/").status_code, 403)
+
 class PayrollWorkflowTests(TestCase):
     def setUp(self):
         self.admin = make_user("payroll-admin@example.com", "admin", "Payroll Admin")
