@@ -2404,8 +2404,8 @@ class LessonViewSet(viewsets.ModelViewSet):
             family_text = "Individual class scheduled: %s with %s." % (course, teacher.name)
         else:
             notify_admins("lesson", "Class needs a teacher: %s for %s." % (course, student_code))
-            family_text = "Individual class requested: %s. Staff will assign a teacher."
-                          % course
+            family_text = ("Individual class requested: %s. Staff will assign a teacher."
+                           % course)
         if adm and adm.user_id:
             notify(adm.user, "lesson", family_text)
         if adm and adm.parent_id and adm.parent_id != adm.user_id:
