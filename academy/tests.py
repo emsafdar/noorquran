@@ -2238,6 +2238,30 @@ class TeacherLinkedStudentScopeTests(TestCase):
         self.linked.refresh_from_db()
         self.assertEqual(self.linked.sabaq, "Alif")
 
+    def test_progress_edit_preserves_attendance_and_notifies_parent(self):
+        self.linked.teacher = self.teacher.name
+        self.linked.attendance = 6
+        self.linked.save(update_fields=["teacher", "attendance"])
+        response = self.client.post("/api/admissions/update_progress/", {
+            "studentId": self.linked.code, "sabaq": "New lesson",
+            "note": "Good recitation",
+        }, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.linked.refresh_from_db()
+        self.assertEqual(self.linked.sabaq, "New lesson")
+        self.assertEqual(self.linked.attendance, 6)
+        self.assertTrue(Notification.objects.filter(
+            user=self.student, kind="progress").exists())
+        self.assertTrue(Notification.objects.filter(
+            user=self.parent, kind="progress").exists())
+
+    def test_progress_rejects_invalid_manual_attendance_value(self):
+        response = self.client.post("/api/admissions/update_progress/", {
+            "studentId": self.linked.code, "attendance": "not-a-number",
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "bad_attendance")
+
     def test_parent_sees_and_can_join_lesson_linked_only_by_admission_fk(self):
         lesson = Lesson.objects.create(
             teacher=self.teacher, admission=self.linked_by_admission,
