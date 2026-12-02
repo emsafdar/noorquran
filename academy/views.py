@@ -2893,7 +2893,7 @@ class LessonViewSet(viewsets.ModelViewSet):
 
         matched = None
         for lesson in Lesson.objects.select_for_update().filter(
-                status__in=("scheduled", "requested", "live")).order_by("-starts_at")[:200]:
+                status__in=("scheduled", "live")).order_by("-starts_at")[:200]:
             rid = lesson.room if lesson.room.startswith("c") and "class:" not in lesson.room else lesson.room
             if norm(rid) != norm(room) and lesson.room != room:
                 continue
