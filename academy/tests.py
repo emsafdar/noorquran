@@ -1483,3 +1483,60 @@ class TeacherLinkedStudentScopeTests(TestCase):
         }, format="json")
         self.assertEqual(allowed.status_code, 200)
 
+class InboxRecipientScopeTests(TestCase):
+    def setUp(self):
+        self.teacher = make_user("inbox-teacher@example.com", "teacher", "Inbox Teacher")
+        self.admin = make_user("inbox-admin@example.com", "admin", "Inbox Admin", is_staff=True)
+        self.parent = make_user("inbox-parent@example.com", "parent", "Linked Parent")
+        self.other_parent = make_user(
+            "inbox-other-parent@example.com", "parent", "Unlinked Parent")
+        self.student = make_user(
+            "inbox-student@example.com", "student", "Linked Student", parent=self.parent)
+        self.admission = Admission.objects.create(
+            user=self.student, parent=self.parent, code="NQ-INBOX1")
+        # This newer record links through admission FK, not the legacy student_code.
+        Lesson.objects.create(
+            teacher=self.teacher, admission=self.admission,
+            starts_at=timezone.now() + timedelta(days=1), status="scheduled")
+        self.teacher_client = APIClient()
+        self.teacher_client.force_authenticate(self.teacher)
+        self.parent_client = APIClient()
+        self.parent_client.force_authenticate(self.parent)
+
+    def test_teacher_contacts_include_lesson_linked_parent_only(self):
+        response = self.teacher_client.get("/api/messages/contacts/")
+        self.assertEqual(response.status_code, 200)
+        ids = {row["id"] for row in response.json()["contacts"]}
+        self.assertIn("u-%d" % self.parent.id, ids)
+        self.assertIn("u-%d" % self.admin.id, ids)
+        self.assertNotIn("u-%d" % self.other_parent.id, ids)
+
+    def test_teacher_cannot_send_to_unrelated_parent_or_another_teacher(self):
+        allowed = self.teacher_client.post("/api/messages/", {
+            "to": "u-%d" % self.parent.id, "text": "Assalamu alaikum",
+        }, format="json")
+        self.assertEqual(allowed.status_code, 201)
+
+        denied = self.teacher_client.post("/api/messages/", {
+            "to": "u-%d" % self.other_parent.id, "text": "Private message",
+        }, format="json")
+        self.assertEqual(denied.status_code, 400)
+
+        other_teacher = make_user(
+            "inbox-other-teacher@example.com", "teacher", "Other Teacher")
+        denied_teacher = self.teacher_client.post("/api/messages/", {
+            "to": "u-%d" % other_teacher.id, "text": "Hello",
+        }, format="json")
+        self.assertEqual(denied_teacher.status_code, 400)
+
+    def test_parent_can_message_teachers_and_admin_but_not_unrelated_parent(self):
+        allowed = self.parent_client.post("/api/messages/", {
+            "to": "u-%d" % self.teacher.id, "text": "Please contact me",
+        }, format="json")
+        self.assertEqual(allowed.status_code, 201)
+
+        denied = self.parent_client.post("/api/messages/", {
+            "to": "u-%d" % self.other_parent.id, "text": "Hello",
+        }, format="json")
+        self.assertEqual(denied.status_code, 400)
+
