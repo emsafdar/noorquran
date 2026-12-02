@@ -3141,14 +3141,22 @@ class LessonViewSet(viewsets.ModelViewSet):
                 show = show and lesson.status == "live"
             if not show:
                 continue
-            names = " ".join(s.get("name") or s.get("studentId", "") for s in (lesson.roster or []))
-            if not names and lesson.admission_id and lesson.admission.user_id:
+            roster = [entry for entry in (lesson.roster or []) if isinstance(entry, dict)]
+            if me.role == "parent":
+                roster = [entry for entry in roster if str(entry.get("studentId") or "") in adm_codes]
+            students = [{"studentId": str(entry.get("studentId") or ""),
+                         "name": str(entry.get("name") or entry.get("studentId") or "")}
+                        for entry in roster if entry.get("studentId")]
+            names = " ".join(entry["name"] for entry in students)
+            if not names and lesson.admission_id and lesson.admission.code in adm_codes and lesson.admission.user_id:
                 names = lesson.admission.user.name
-            elif not names and lesson.student_uid:
+                students = [{"studentId": lesson.admission.code, "name": names}]
+            elif not names and lesson.student_code in adm_codes and lesson.student_uid:
                 names = User.objects.filter(pk=lesson.student_uid).values_list("name", flat=True).first() or ""
+                students = [{"studentId": lesson.student_code, "name": names}]
             short = lesson.room[6:] if lesson.room.startswith("class:") else lesson.room
             out.append({"room": "class:" + short, "short": short, "course": lesson.course or "",
-                        "teacher": lesson.teacher_name or "", "student": names,
+                        "teacher": lesson.teacher_name or "", "student": names, "students": students,
                         "studentId": lesson.student_code or (lesson.admission.code if lesson.admission_id else ""),
                         "lessonId": "L-%d" % lesson.id, "status": lesson.status,
                         "since": ms_dt(lesson.starts_at), "members": [], "auto": True})
