@@ -2482,6 +2482,10 @@ class LessonViewSet(viewsets.ModelViewSet):
             teacher = resolve_teacher(lesson.teacher_name)
             if not teacher:
                 return Response({"error": "bad_teacher"}, status=400)
+        elif me.role == "admin" or me.is_staff:
+            prof = reserve_teacher(
+                lesson.course, ms_dt(lesson.starts_at), lesson.duration_min)
+            teacher = prof.user if prof else None
         if not teacher:
             return Response({"error": "bad_teacher"}, status=400)
         lesson.teacher = teacher
