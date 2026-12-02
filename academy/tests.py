@@ -2174,6 +2174,20 @@ class AdminAdmissionAccountFlowTests(TestCase):
         self.assertEqual(parent.name, "Existing Parent")
         self.assertTrue(parent.check_password("test-pass-123"))
 
+    def test_repeated_trial_admission_creation_reuses_existing_child_record(self):
+        parent = make_user(
+            "repeat-parent@example.com", "parent", "Repeat Parent")
+        payload = {
+            "studentName": "Repeat Child", "parentName": parent.name,
+            "email": parent.email, "course": "Tajweed",
+        }
+        first = self.client.post("/api/admissions/save/", payload, format="json")
+        second = self.client.post("/api/admissions/save/", payload, format="json")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(first.json()["id"], second.json()["id"])
+        self.assertEqual(Admission.objects.filter(parent=parent).count(), 1)
+
     def test_new_student_login_requires_password(self):
         response = self.client.post("/api/admissions/save/", {
             "studentName": "No Password", "email": "no-password@example.com",
