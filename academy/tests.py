@@ -3168,6 +3168,12 @@ class ParentHomeworkAndLessonReportTests(TestCase):
         self.parent_client = APIClient()
         self.parent_client.force_authenticate(self.parent)
 
+    def test_parent_cannot_end_a_child_class(self):
+        response = self.parent_client.post(
+            "/api/lessons/%d/end/" % self.lesson.id,
+            {"progressReport": "Report", "homeworkDetail": "Homework"}, format="json")
+        self.assertEqual(response.status_code, 403)
+
     def test_teacher_cannot_end_class_without_report_and_homework(self):
         response = self.teacher_client.post(
             "/api/lessons/%d/end/" % self.lesson.id,
