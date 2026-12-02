@@ -1175,6 +1175,16 @@ class CashPaymentTests(TestCase):
         self.assertEqual(Invoice.objects.count(), 1)
         self.assertFalse(Invoice.objects.filter(title="Unauthorized invoice").exists())
 
+    def test_teacher_cannot_confirm_manual_payment(self):
+        teacher = make_user("cash-teacher@example.com", "teacher", "Cash Teacher")
+        client = APIClient()
+        client.force_authenticate(teacher)
+        response = client.post("/api/invoices/%s/pay/" % self.inv.ref,
+                               {"method": "cash"}, format="json")
+        self.assertEqual(response.status_code, 403)
+        self.inv.refresh_from_db()
+        self.assertEqual(self.inv.status, "unpaid")
+
     def test_request_cash_then_staff_confirms(self):
         self.client.force_authenticate(self.parent)
         res = self.client.post("/api/invoices/%s/request_cash/" % self.inv.ref)
