@@ -817,7 +817,12 @@ class ReviewViewSet(PublicReadMixin, viewsets.ModelViewSet):
 
 
 class SimpleViewSet(PublicReadMixin, viewsets.ModelViewSet):
-    pass
+    def get_queryset(self):
+        qs = super().get_queryset()
+        u = self.request.user
+        if not (u.is_authenticated and (u.role == "admin" or u.is_staff)):
+            qs = qs.filter(active=True)
+        return qs
 
 
 class FaqViewSet(SimpleViewSet):
