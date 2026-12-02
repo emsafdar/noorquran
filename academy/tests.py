@@ -1719,11 +1719,11 @@ class ClassroomWebsocketTests(TransactionTestCase):
             self.assertTrue(agreed.startswith("nq-"))
             await comm.send_json_to({
                 "t": "join", "room": self.room, "clientId": "c1",
-                "name": "Fake Name", "role": "admin",
+                "name": "Fake Name", "role": "admin", "studentId": self.adm.code,
             })
             msg = await comm.receive_json_from()
             self.assertEqual(msg["kind"], "roster")
-            self.assertEqual(msg["members"][0]["role"], "student")
+            self.assertEqual(msg["members"][0]["role"], "observer")
             self.assertEqual(msg["members"][0]["name"], "Parent")
             self.assertNotEqual(msg["you"], "c1")
             self.assertEqual(msg["members"][0]["id"], msg["you"])
@@ -1739,7 +1739,7 @@ class ClassroomWebsocketTests(TransactionTestCase):
 
             await parent.send_json_to({"t": "join", "room": self.room,
                                        "clientId": "parent-spoof", "name": "Admin",
-                                       "role": "admin"})
+                                       "role": "admin", "studentId": self.adm.code})
             parent_roster = await parent.receive_json_from()
             self.assertEqual(parent_roster["kind"], "roster")
 
