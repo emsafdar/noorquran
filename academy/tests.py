@@ -877,6 +877,11 @@ class LessonPermissionTests(TestCase):
             "starts_at": timezone.now() + timedelta(days=1), "duration_min": 30,
         }, format="json")
         self.assertEqual(create.status_code, 403)
+        schedule = self.client.post("/api/lessons/schedule/", {
+            "studentId": self.adm.code, "course": "Noorani Qaida",
+            "startTs": int((timezone.now() + timedelta(days=1)).timestamp() * 1000),
+        }, format="json")
+        self.assertEqual(schedule.status_code, 403)
         group = self.make_lesson()
         group.lesson_type = "group"
         group.seats = 5
