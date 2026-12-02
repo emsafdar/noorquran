@@ -4,6 +4,7 @@ Run locally with:
     python manage.py test academy -v 2
 """
 from datetime import timedelta
+from types import SimpleNamespace
 
 from asgiref.sync import async_to_sync
 from channels.routing import URLRouter
@@ -21,6 +22,7 @@ from .models import (
 )
 from .access import user_can_join_lesson
 from .routing import websocket_urlpatterns
+from .serializers import LessonSerializer
 
 
 def make_user(email, role, name, **extra):
@@ -1593,6 +1595,34 @@ class CashPaymentTests(TestCase):
         self.assertEqual(self.inv.status, "paid")
         self.assertEqual(self.inv.method, "cash")
 
+
+class LessonAttendancePrivacyTests(TestCase):
+    def test_group_attendance_map_is_filtered_to_the_viewing_family(self):
+        parent_one = make_user("privacy-parent-one@example.com", "parent", "Parent One")
+        parent_two = make_user("privacy-parent-two@example.com", "parent", "Parent Two")
+        children = []
+        for index, parent in enumerate((parent_one, parent_one, parent_two), start=1):
+            child = make_user("privacy-child-%d@example.com" % index, "student",
+                              "Child %d" % index, parent=parent)
+            admission = Admission.objects.create(
+                user=child, parent=parent, code="NQ-PRIV%d" % index)
+            children.append((child, admission))
+        lesson = Lesson.objects.create(
+            lesson_type="group", room="class-privacy", starts_at=timezone.now(),
+            status="scheduled", attended={
+                children[0][1].code: 1,
+                children[1][1].code: 1,
+                children[2][1].code: 1,
+            },
+            roster=[{"studentId": admission.code} for _, admission in children],
+        )
+        own = LessonSerializer(
+            lesson, context={"request": SimpleNamespace(user=parent_one)}).data
+        other = LessonSerializer(
+            lesson, context={"request": SimpleNamespace(user=parent_two)}).data
+        self.assertEqual(set(own["attended"]), {
+            children[0][1].code, children[1][1].code})
+        self.assertEqual(set(other["attended"]), {children[2][1].code})
 
 class ClassroomWebsocketTests(TransactionTestCase):
     def setUp(self):
