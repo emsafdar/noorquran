@@ -46,37 +46,55 @@ def lesson_for_room(room):
 
 
 def student_has_unpaid_invoice(user, lesson):
+    """Check only the current user's student(s), not unrelated group classmates."""
     codes = {lesson.student_code} if lesson.student_code else set()
     if lesson.admission_id:
         codes.add(lesson.admission.code)
-    codes.update(str(s.get("studentId") or "") for s in (lesson.roster or []) if isinstance(s, dict))
+    roster = [entry for entry in (lesson.roster or []) if isinstance(entry, dict)]
+    codes.update(str(entry.get("studentId") or "") for entry in roster)
     codes.discard("")
+
     student_ids = {lesson.student_uid} if lesson.student_uid else set()
     if lesson.admission_id and lesson.admission.user_id:
         student_ids.add(lesson.admission.user_id)
-    for s in (lesson.roster or []):
-        if isinstance(s, dict):
-            uid = str(s.get("studentUid") or "")
-            if uid.startswith("u-") and uid[2:].isdigit():
-                student_ids.add(int(uid[2:]))
+    for entry in roster:
+        uid = str(entry.get("studentUid") or "")
+        if uid.startswith("u-") and uid[2:].isdigit():
+            student_ids.add(int(uid[2:]))
     student_ids.discard(None)
-    from .models import Invoice
-    qs = Invoice.objects.filter(status__in=("unpaid", "pending_cash"))
-    q = Q()
-    if codes:
-        q |= Q(student_code__in=codes)
-    if student_ids:
-        q |= Q(student_id__in=student_ids) | Q(student_uid__in=student_ids)
-    if not q:
-        return False
-    # only gate for the student/parent who owns the lesson
+
     own_codes = set(Admission.objects.filter(
         Q(user=user) | Q(parent=user) | Q(email=user.email)
     ).values_list("code", flat=True))
-    if not (own_codes & codes or user.id in student_ids):
-        return False
-    return qs.filter(q).exists()
+    my_codes = own_codes & codes
+    my_student_ids = set(Admission.objects.filter(
+        code__in=my_codes).values_list("user_id", flat=True))
+    if user.id in student_ids:
+        my_student_ids.add(user.id)
+    if user.role == "parent":
+        child_ids = User.objects.filter(
+            pk__in=student_ids, parent=user).values_list("id", flat=True)
+        my_student_ids.update(child_ids)
+    elif user.role == "student" and user.parent_id:
+        # Legacy family-level invoices may be attached to the parent account.
+        account_ids = {user.id, user.parent_id}
+    else:
+        account_ids = {user.id}
 
+    if user.role == "parent":
+        account_ids = {user.id}
+    if not my_codes and not my_student_ids and not account_ids:
+        return False
+
+    from .models import Invoice
+    unpaid = Invoice.objects.filter(status__in=("unpaid", "pending_cash"))
+    scope = Q(student_code__in=my_codes)
+    if my_student_ids:
+        scope |= Q(student_id__in=my_student_ids) | Q(student_uid__in=my_student_ids)
+    # Include account-level invoices only when they have no student code.
+    scope |= Q(student_code="") & (
+        Q(student_id__in=account_ids) | Q(student_uid__in=account_ids))
+    return unpaid.filter(scope).exists()
 
 def user_can_join_lesson(user, lesson):
     """Token-derived user check. Never trust a client-supplied role or name."""
