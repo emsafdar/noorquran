@@ -9,7 +9,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from . import package_policy as policy
-from .models import Admission, Lesson
+from .models import Admission, Lesson, User
 
 
 def norm_room(value):
@@ -102,7 +102,9 @@ def user_can_join_lesson(user, lesson):
     codes = set(Admission.objects.filter(
         Q(user=user) | Q(parent=user) | Q(email=user.email)
     ).values_list("code", flat=True))
-    if lesson.student_uid == user.id:
+    if lesson.student_uid == user.id or (
+            user.role == "parent" and lesson.student_uid and
+            User.objects.filter(pk=lesson.student_uid, parent=user).exists()):
         allowed = True
     elif lesson.admission_id and (
             lesson.admission.user_id == user.id or lesson.admission.parent_id == user.id or
