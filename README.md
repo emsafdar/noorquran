@@ -147,7 +147,7 @@ allow 5 verification attempts, and are rate-limited per account and per IP.
 
 ### Automatic class start and end
 
-The backend runs `/api/cron/lesson-lifecycle/` every minute through Vercel Cron. Add a long random `CRON_SECRET` value to the Vercel project's Production environment variables and redeploy. Vercel sends it as a Bearer token to the cron endpoint. Scheduled lessons become live at their start time and end at `start + duration`, whether or not a teacher or student has joined. Connected classroom sockets are closed at the scheduled end. Teachers can submit the class report and homework after the class has ended.
+The backend exposes `/api/cron/lesson-lifecycle/` for a one-minute scheduler. Add a long random `CRON_SECRET` value to the Vercel project's Production environment variables and redeploy; the scheduler must send it as `Authorization: Bearer <CRON_SECRET>`. Vercel Pro/Enterprise supports per-minute cron precision; Hobby is limited to once-daily cron, so on Hobby use an external scheduler to call this endpoint every minute. Scheduled lessons become live at their start time and end at `start + duration`, whether or not a teacher or student has joined. Connected classroom sockets are closed at the scheduled end. Teachers can submit the class report and homework after the class has ended.
 
 ### 2.5 WebSocket notes on Vercel
 
