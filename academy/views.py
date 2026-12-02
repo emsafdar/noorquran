@@ -162,7 +162,7 @@ def owns_reg(user, code):
         return False
     if adm.user_id == user.id:
         return True
-    if adm.parent_id == user.id:
+    if adm.parent_id == user.id or (adm.user_id and adm.user.parent_id == user.id):
         return True
     if user.email and (adm.email == user.email or adm.user.email == user.email):
         return True
@@ -1287,7 +1287,7 @@ class AdmissionViewSet(viewsets.ModelViewSet):
             if u.role == "teacher":
                 qs = qs.filter(code__in=teacher_student_codes(u))
             elif u.role == "parent":
-                qs = qs.filter(Q(user=u) | Q(parent=u))
+                qs = qs.filter(Q(user=u) | Q(parent=u) | Q(user__parent=u))
             else:
                 qs = qs.filter(user=u)
         code = self.request.query_params.get("code")
