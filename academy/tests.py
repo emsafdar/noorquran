@@ -2048,3 +2048,34 @@ class TrialBookingFlowTests(TestCase):
         self.assertTrue(any(x["id"] == "L-%d" % lesson.id
                             for x in visible.json()["lessons"]))
 
+class ReviewSubmissionTests(TestCase):
+    def test_parent_and_student_can_submit_hidden_reviews(self):
+        parent = make_user("review-parent@example.com", "parent", "Review Parent")
+        student = make_user(
+            "review-student@example.com", "student", "Review Student", parent=parent)
+        parent_client = APIClient()
+        parent_client.force_authenticate(parent)
+        student_client = APIClient()
+        student_client.force_authenticate(student)
+
+        parent_response = parent_client.post("/api/reviews/submit/", {
+            "name": parent.name, "text": "The lessons are clear and helpful.", "stars": 5,
+        }, format="json")
+        student_response = student_client.post("/api/reviews/submit/", {
+            "name": student.name, "text": "I enjoy learning here every week.", "stars": 5,
+        }, format="json")
+        self.assertEqual(parent_response.status_code, 200)
+        self.assertEqual(student_response.status_code, 200)
+        self.assertEqual(Review.objects.count(), 2)
+        self.assertFalse(Review.objects.filter(active=True).exists())
+
+    def test_unrelated_role_cannot_submit_family_review(self):
+        teacher = make_user("review-teacher@example.com", "teacher", "Review Teacher")
+        client = APIClient()
+        client.force_authenticate(teacher)
+        response = client.post("/api/reviews/submit/", {
+            "name": teacher.name, "text": "A review from a teacher account.", "stars": 5,
+        }, format="json")
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(Review.objects.count(), 0)
+
