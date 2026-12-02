@@ -145,6 +145,10 @@ for every caller and no code is created. With them, the response is always
 Codes expire in 15 minutes (`RESET_CODE_MINUTES`), are stored only as a hash,
 allow 5 verification attempts, and are rate-limited per account and per IP.
 
+### Automatic class start and end
+
+The backend runs `/api/cron/lesson-lifecycle/` every minute through Vercel Cron. Add a long random `CRON_SECRET` value to the Vercel project's Production environment variables and redeploy. Vercel sends it as a Bearer token to the cron endpoint. Scheduled lessons become live at their start time and end at `start + duration`, whether or not a teacher or student has joined. Connected classroom sockets are closed at the scheduled end. Teachers can submit the class report and homework after the class has ended.
+
 ### 2.5 WebSocket notes on Vercel
 
 - WebSockets run on the same Function as the API; Fluid compute is enabled in
