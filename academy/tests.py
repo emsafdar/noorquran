@@ -1368,3 +1368,104 @@ class BulkFeeTests(TestCase):
         }, format="json")
         self.assertEqual(res.status_code, 403)
         self.assertEqual(Invoice.objects.count(), 0)
+
+class TeacherLinkedStudentScopeTests(TestCase):
+    """A teacher's lesson history grants access only to those linked students."""
+
+    def setUp(self):
+        self.teacher = make_user("scope-teacher@example.com", "teacher", "Scope Teacher")
+        self.other_teacher = make_user(
+            "scope-other-teacher@example.com", "teacher", "Other Teacher")
+        self.student = make_user("scope-student@example.com", "student", "Linked Student")
+        self.other_student = make_user(
+            "scope-other-student@example.com", "student", "Unlinked Student")
+        self.linked = Admission.objects.create(
+            user=self.student, code="NQ-SCOPE1", course="Tajweed")
+        self.unlinked = Admission.objects.create(
+            user=self.other_student, code="NQ-SCOPE2", course="Tajweed")
+        Lesson.objects.create(
+            teacher=self.teacher, teacher_name=self.teacher.name,
+            student_code=self.linked.code, student_uid=self.student.id,
+            starts_at=timezone.now() + timedelta(days=1), status="scheduled")
+        Lesson.objects.create(
+            teacher=self.other_teacher, teacher_name=self.other_teacher.name,
+            student_code=self.unlinked.code, student_uid=self.other_student.id,
+            starts_at=timezone.now() + timedelta(days=1), status="scheduled")
+        self.client = APIClient()
+        self.client.force_authenticate(self.teacher)
+
+    def test_admissions_list_count_and_detail_are_teacher_scoped(self):
+        response = self.client.get("/api/admissions/?limit=1")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["total"], 1)
+        self.assertEqual(
+            [row["id"] for row in response.json()["regs"]], [self.linked.code])
+
+        allowed = self.client.get("/api/admissions/%s/" % self.linked.pk)
+        denied = self.client.get("/api/admissions/%s/" % self.unlinked.pk)
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(denied.status_code, 404)
+
+    def test_progress_read_and_write_require_a_linked_student(self):
+        denied = self.client.get(
+            "/api/admissions/progress_value/?code=%s" % self.unlinked.code)
+        self.assertEqual(denied.status_code, 403)
+        denied = self.client.post("/api/admissions/update_progress/", {
+            "studentId": self.unlinked.code, "sabaq": "Unauthorized change",
+        }, format="json")
+        self.assertEqual(denied.status_code, 403)
+
+        allowed = self.client.post("/api/admissions/update_progress/", {
+            "studentId": self.linked.code, "sabaq": "Alif",
+        }, format="json")
+        self.assertEqual(allowed.status_code, 200)
+        self.linked.refresh_from_db()
+        self.assertEqual(self.linked.sabaq, "Alif")
+
+    def test_homework_list_create_and_detail_are_teacher_scoped(self):
+        from .models import Assignment
+
+        own = Assignment.objects.create(student_code=self.linked.code, title="Own homework")
+        foreign = Assignment.objects.create(student_code=self.unlinked.code, title="Other homework")
+        response = self.client.get("/api/assignments/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [row["studentId"] for row in response.json()["assignments"]],
+            [self.linked.code])
+
+        self.assertEqual(self.client.get("/api/assignments/%s/" % own.pk).status_code, 200)
+        self.assertEqual(self.client.get("/api/assignments/%s/" % foreign.pk).status_code, 404)
+        denied = self.client.post("/api/assignments/", {
+            "studentId": self.unlinked.code, "title": "Should not be assigned",
+            "dueTs": 123456,
+        }, format="json")
+        self.assertEqual(denied.status_code, 400)
+        allowed = self.client.post("/api/assignments/", {
+            "studentId": self.linked.code, "title": "Linked homework",
+            "dueTs": 123456,
+        }, format="json")
+        self.assertEqual(allowed.status_code, 201)
+
+    def test_invoice_list_detail_and_creation_are_teacher_scoped(self):
+        own = Invoice.objects.create(
+            student=self.student, student_code=self.linked.code, title="Own fee", amount=10)
+        foreign = Invoice.objects.create(
+            student=self.other_student, student_code=self.unlinked.code,
+            title="Other fee", amount=20)
+        response = self.client.get("/api/invoices/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [row["studentId"] for row in response.json()["invoices"]],
+            [self.linked.code])
+
+        self.assertEqual(self.client.get("/api/invoices/%s/" % own.ref).status_code, 200)
+        self.assertEqual(self.client.get("/api/invoices/%s/" % foreign.ref).status_code, 404)
+        denied = self.client.post("/api/invoices/save/", {
+            "studentId": self.unlinked.code, "amount": 10,
+        }, format="json")
+        self.assertEqual(denied.status_code, 403)
+        allowed = self.client.post("/api/invoices/save/", {
+            "studentId": self.linked.code, "amount": 10,
+        }, format="json")
+        self.assertEqual(allowed.status_code, 200)
+
