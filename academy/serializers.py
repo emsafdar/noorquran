@@ -257,6 +257,9 @@ def nested_settings(s):
             "facebook": s.facebook or "",
             "youtube": s.youtube or "",
             "instagram": s.instagram or "",
+            "tiktok": s.tiktok or "",
+            "email": s.contact_email or "",
+            "address": s.address or "",
         },
         "fees": {
             "admissionFee": s.admission_fee or 0,
@@ -276,6 +279,7 @@ def nested_settings(s):
         },
         "site": {
             "brand": s.brand or "",
+            "logoUrl": s.logo_url or "",
             "tagline": s.tagline or "",
             "newsLabel": s.news_label or "",
             "footerNote": s.footer_note or "",
@@ -297,9 +301,13 @@ def apply_nested_settings(s, o):
             s.whatsapp = c["whatsapp"].strip()[:30]
         if isinstance(c.get("display"), str):
             s.display_phone = c["display"].strip()[:30]
-        for f in ("facebook", "youtube", "instagram"):
+        for f in ("facebook", "youtube", "instagram", "tiktok"):
             if isinstance(c.get(f), str):
                 setattr(s, f, c[f].strip()[:200])
+        if isinstance(c.get("email"), str):
+            s.contact_email = c["email"].strip()[:254]
+        if isinstance(c.get("address"), str):
+            s.address = c["address"].strip()[:300]
     f = o.get("fees") or {}
     if isinstance(f, dict):
         if f.get("admissionFee") is not None:
@@ -348,6 +356,8 @@ def apply_nested_settings(s, o):
     if isinstance(st, dict):
         if isinstance(st.get("brand"), str) and st["brand"].strip():
             s.brand = st["brand"].strip()[:60]
+        if isinstance(st.get("logoUrl"), str):
+            s.logo_url = st["logoUrl"].strip()[:200]
         if isinstance(st.get("tagline"), str):
             s.tagline = st["tagline"][:120]
         if isinstance(st.get("newsLabel"), str):
@@ -410,7 +420,7 @@ class NewsSerializer(serializers.ModelSerializer):
 class PageSerializer(serializers.ModelSerializer):
     class Meta:
         model = Page
-        fields = ["slug", "title", "body", "custom"]
+        fields = ["slug", "title", "body", "attachment_url", "custom"]
 
     def to_representation(self, obj):
         data = super().to_representation(obj)
