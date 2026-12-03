@@ -18,7 +18,7 @@ from rest_framework.test import APIClient
 from .models import (
     AccountRequest, Admission, Assignment, Attempt, Booking, Cert, ClassRequest, ClassSlot, Course, Invoice,
     Lesson, Material, Notification, Package, PackageSlot, Payroll, Quiz, Review, TeacherInterest, TeacherProfile,
-    TeacherProfileChange, SiteSettings, User,
+    TeacherProfileChange, SiteSettings, StartupSetup, User,
 )
 from .access import parent_observer_student_uid, user_can_join_lesson
 from .routing import websocket_urlpatterns
@@ -3319,3 +3319,49 @@ class ParentQuizResultRemarkTests(TestCase):
                                     {"studentId": "NQ-RMK001", "answers": [1]}, format="json")
         self.assertEqual(denied.status_code, 403)
         self.assertEqual(denied.json()["error"], "parents_cannot_attempt_quizzes")
+
+
+
+class StartupSetupWizardTests(TestCase):
+    def setUp(self):
+        self.admin = make_user("wizard-admin@example.com", "admin", "Wizard Admin", is_staff=True)
+        self.client = APIClient()
+        self.client.force_authenticate(self.admin)
+
+    def test_admin_can_autosave_and_resume_draft(self):
+        response = self.client.patch("/api/startup-setup/", {
+            "currentStep": "identity",
+            "completedSteps": ["welcome"],
+            "data": {"identity": {"name": "NoorQuran Test", "tagline": "Learn Quran"}},
+        }, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "in_progress")
+        resumed = self.client.get("/api/startup-setup/")
+        self.assertEqual(resumed.json()["data"]["identity"]["name"], "NoorQuran Test")
+        self.assertEqual(resumed.json()["currentStep"], "identity")
+
+    def test_cleanup_requires_confirmation_and_never_deletes_admin(self):
+        student = make_user("wizard-student@example.com", "student", "Test Student")
+        Admission.objects.create(user=student, course="Qaida")
+        preview = self.client.post("/api/startup-setup/", {
+            "action": "preview_cleanup", "categories": ["students"],
+        }, format="json")
+        self.assertEqual(preview.status_code, 200)
+        self.assertGreaterEqual(preview.json()["total"], 2)
+        denied = self.client.post("/api/startup-setup/", {
+            "action": "cleanup", "categories": ["students"], "confirmation": "wrong",
+        }, format="json")
+        self.assertEqual(denied.status_code, 400)
+        deleted = self.client.post("/api/startup-setup/", {
+            "action": "cleanup", "categories": ["students"], "confirmation": "DELETE TEST DATA",
+        }, format="json")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertFalse(User.objects.filter(pk=student.pk).exists())
+        self.assertTrue(User.objects.filter(pk=self.admin.pk).exists())
+
+    def test_non_admin_cannot_access_startup_setup(self):
+        parent = make_user("wizard-parent@example.com", "parent", "Parent")
+        client = APIClient()
+        client.force_authenticate(parent)
+        response = client.get("/api/startup-setup/")
+        self.assertEqual(response.status_code, 403)
