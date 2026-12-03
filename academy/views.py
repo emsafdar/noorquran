@@ -4134,6 +4134,7 @@ class StartupSetupView(APIView):
             "student_accounts": User.objects.filter(role="student"),
         },
         "teachers": {
+            "teacher_profile_changes": TeacherProfileChange,
             "teacher_profiles": TeacherProfile,
             "teacher_accounts": User.objects.filter(role="teacher"),
         },
@@ -4147,6 +4148,7 @@ class StartupSetupView(APIView):
             "class_slots": ClassSlot,
             "teacher_interests": TeacherInterest,
             "trial_bookings": Booking,
+            "account_requests": AccountRequest,
         },
         "finance": {
             "invoices": Invoice,
