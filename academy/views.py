@@ -41,6 +41,7 @@ from .models import (
     Quiz,
     Review,
     SiteSettings,
+    StartupSetup,
     Slot,
     Step,
     TeacherInterest,
@@ -4118,3 +4119,155 @@ class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
             except (TypeError, ValueError):
                 pass
         return Response({"ok": True})
+
+
+
+# ---------------------------------------------------------------- startup wizard
+class StartupSetupView(APIView):
+    """Admin-only, resumable setup draft and explicitly confirmed test-data cleanup."""
+
+    permission_classes = [IsAdmin]
+
+    CLEANUP_GROUPS = {
+        "students": {
+            "admissions": Admission,
+            "student_accounts": User.objects.filter(role="student"),
+        },
+        "teachers": {
+            "teacher_profiles": TeacherProfile,
+            "teacher_accounts": User.objects.filter(role="teacher"),
+        },
+        "courses_packages": {
+            "packages": Package,
+            "courses": Course,
+        },
+        "classes": {
+            "lessons": Lesson,
+            "class_requests": ClassRequest,
+            "class_slots": ClassSlot,
+            "teacher_interests": TeacherInterest,
+            "trial_bookings": Booking,
+        },
+        "finance": {
+            "invoices": Invoice,
+            "payroll": Payroll,
+        },
+        "feedback": {
+            "complaints": Complaint,
+            "reviews": Review,
+        },
+        "learning": {
+            "quizzes": Quiz,
+            "quiz_attempts": Attempt,
+            "assignments": Assignment,
+            "certificates": Cert,
+            "materials": Material,
+        },
+        "communications": {
+            "messages": Message,
+            "notifications": Notification,
+        },
+        "site_content": {
+            "faqs": Faq,
+            "time_slots": Slot,
+            "steps": Step,
+            "news": NewsItem,
+        },
+    }
+
+    def _snapshot(self, setup):
+        return {
+            "ok": True,
+            "status": setup.status,
+            "currentStep": setup.current_step,
+            "completedSteps": setup.completed_steps or [],
+            "data": setup.data or {},
+            "updatedAt": setup.updated_at.isoformat() if setup.updated_at else None,
+            "completedAt": setup.completed_at.isoformat() if setup.completed_at else None,
+        }
+
+    def get(self, request):
+        return Response(self._snapshot(StartupSetup.load()))
+
+    def patch(self, request):
+        setup = StartupSetup.load()
+        payload = request.data if isinstance(request.data, dict) else {}
+        incoming = payload.get("data", {})
+        if not isinstance(incoming, dict):
+            return Response({"error": "data_must_be_object"}, status=400)
+        # Keep each autosave bounded and merge by top-level step key.
+        if len(str(incoming)) > 1500000:
+            return Response({"error": "draft_too_large"}, status=413)
+        merged = dict(setup.data or {})
+        merged.update(incoming)
+        setup.data = merged
+        step = str(payload.get("currentStep") or setup.current_step)[:40]
+        setup.current_step = step
+        done = payload.get("completedSteps")
+        if isinstance(done, list):
+            setup.completed_steps = list(dict.fromkeys(
+                str(x)[:40] for x in done if isinstance(x, str)
+            ))[:30]
+        if setup.status != "completed":
+            setup.status = "in_progress"
+        setup.save()
+        return Response(self._snapshot(setup))
+
+    def post(self, request):
+        setup = StartupSetup.load()
+        action_name = str(request.data.get("action") or "").strip()
+
+        if action_name == "preview_cleanup":
+            categories = request.data.get("categories") or []
+            if not isinstance(categories, list):
+                return Response({"error": "invalid_categories"}, status=400)
+            unknown = set(categories) - set(self.CLEANUP_GROUPS)
+            if unknown:
+                return Response({"error": "invalid_categories", "categories": sorted(unknown)}, status=400)
+            counts = {}
+            total = 0
+            for category in categories:
+                counts[category] = {}
+                for label, source in self.CLEANUP_GROUPS[category].items():
+                    qs = source if hasattr(source, "count") and not hasattr(source, "objects") else source.objects.all()
+                    n = qs.count()
+                    counts[category][label] = n
+                    total += n
+            return Response({"ok": True, "counts": counts, "total": total,
+                             "protected": ["admin accounts", "site settings", "legal pages", "startup wizard"]})
+
+        if action_name == "cleanup":
+            categories = request.data.get("categories") or []
+            if not isinstance(categories, list) or not categories:
+                return Response({"error": "select_cleanup_categories"}, status=400)
+            unknown = set(categories) - set(self.CLEANUP_GROUPS)
+            if unknown:
+                return Response({"error": "invalid_categories"}, status=400)
+            if request.data.get("confirmation") != "DELETE TEST DATA":
+                return Response({"error": "confirmation_required"}, status=400)
+            deleted = {}
+            with transaction.atomic():
+                # Reverse dependency order; Django handles FK cascades inside the transaction.
+                for category in categories:
+                    deleted[category] = {}
+                    entries = list(self.CLEANUP_GROUPS[category].items())
+                    for label, source in entries:
+                        qs = source if hasattr(source, "count") and not hasattr(source, "objects") else source.objects.all()
+                        count = qs.count()
+                        qs.delete()
+                        deleted[category][label] = count
+                history = list(setup.cleanup_history or [])
+                history.append({"at": timezone.now().isoformat(), "by": request.user.email,
+                                "categories": categories, "deleted": deleted})
+                setup.cleanup_history = history[-20:]
+                setup.save(update_fields=["cleanup_history", "updated_at"])
+            return Response({"ok": True, "deleted": deleted})
+
+        if action_name == "complete":
+            setup.status = "completed"
+            setup.completed_at = timezone.now()
+            setup.current_step = "complete"
+            setup.save(update_fields=["status", "completed_at", "current_step", "updated_at"])
+            return Response(self._snapshot(setup))
+
+        return Response({"error": "unknown_action"}, status=400)
