@@ -700,3 +700,15 @@ class StartupSetup(models.Model):
 
     def __str__(self):
         return "Startup setup (%s)" % self.status
+
+
+class DashboardGuideProgress(models.Model):
+    """Per-user completion state for the short role-based dashboard guide."""
+
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="dashboard_guide")
+    completed = models.BooleanField(default=False)
+    dismissed = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return "Dashboard guide (%s)" % self.user.email
