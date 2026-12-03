@@ -4263,6 +4263,54 @@ class StartupSetupView(APIView):
                 setup.save(update_fields=["cleanup_history", "updated_at"])
             return Response({"ok": True, "deleted": deleted})
 
+        if action_name == "import_roster":
+            role = str(request.data.get("role") or "").strip()
+            password = str(request.data.get("password") or "")
+            rows = request.data.get("users") or []
+            if role not in ("teacher", "student") or len(password) < 6 or not isinstance(rows, list):
+                return Response({"error": "invalid_import"}, status=400)
+            created, skipped, errors = 0, 0, []
+            with transaction.atomic():
+                for index, row in enumerate(rows[:500], start=1):
+                    if not isinstance(row, dict):
+                        errors.append({"row": index, "error": "invalid_row"})
+                        continue
+                    name = str(row.get("name") or "").strip()[:80]
+                    email = str(row.get("email") or "").strip().lower()
+                    phone = str(row.get("phone") or "").strip()[:30]
+                    if not name or (email and "@" not in email):
+                        errors.append({"row": index, "error": "name_or_email_invalid"})
+                        continue
+                    if email and User.objects.filter(email=email).exists():
+                        skipped += 1
+                        continue
+                    if not email and role != "student":
+                        errors.append({"row": index, "error": "email_required_for_teacher"})
+                        continue
+                    email = email or ("%s+%s@import.local" % (
+                        slugify(name.split()[0]) or "student", secrets.token_hex(4)))
+                    user = User.objects.create_user(
+                        email=email, password=password, name=name, phone=phone,
+                        role=role, is_active=True, is_staff=False)
+                    if role == "teacher":
+                        profile = TeacherProfile.objects.create(
+                            user=user, name=name,
+                            spec=str(row.get("spec") or row.get("subject") or "")[:120],
+                            subjects=str(row.get("subjects") or row.get("subject") or "")[:200],
+                            exp=str(row.get("experience") or "")[:40],
+                            edu=str(row.get("education") or "")[:120],
+                            active=False)
+                    else:
+                        course = str(row.get("course") or "")[:60]
+                        parent_name = str(row.get("parentName") or row.get("parent") or "")[:80]
+                        Admission.objects.create(
+                            user=user, parent_name=parent_name, phone=phone,
+                            email=email, course=course, age=str(row.get("age") or "")[:10],
+                            gender=str(row.get("gender") or "")[:16])
+                    created += 1
+            return Response({"ok": True, "created": created, "skipped": skipped,
+                             "errors": errors[:50]})
+
         if action_name == "complete":
             setup.status = "completed"
             setup.completed_at = timezone.now()
