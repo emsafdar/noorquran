@@ -4286,6 +4286,10 @@ class StartupSetupView(APIView):
                     if email and User.objects.filter(email=email).exists():
                         skipped += 1
                         continue
+                    if not email and role == "student" and Admission.objects.filter(
+                            user__name__iexact=name, phone=phone).exists():
+                        skipped += 1
+                        continue
                     if not email and role != "student":
                         errors.append({"row": index, "error": "email_required_for_teacher"})
                         continue
