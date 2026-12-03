@@ -5,6 +5,7 @@ import secrets
 from datetime import datetime, timedelta, timezone as dt_timezone
 
 from django.db import transaction
+from django.shortcuts import get_object_or_404
 from django.db.models import Count, F, Q, Sum
 from django.utils import timezone
 from rest_framework import serializers, status, viewsets
@@ -3966,9 +3967,25 @@ class ComplaintViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         u = self.request.user
         qs = super().get_queryset()
-        if u.role == "admin" or u.is_staff:
-            return qs[:200]
-        return qs.filter(Q(from_user=u) | Q(against=u))[:200]
+        if u.role in ("admin", "staff") or u.is_staff:
+            return qs[:200] if self.action == "list" else qs
+        scoped = qs.filter(Q(from_user=u) | Q(against=u))
+        return scoped[:200] if self.action == "list" else scoped
+
+    def get_object(self):
+        # Complaint IDs are exposed as CP-123 in the UI, while older clients
+        # may send 123. Accept both forms for detail actions.
+        raw_id = str(self.kwargs.get(self.lookup_url_kwarg or self.lookup_field, "")).strip()
+        if raw_id.upper().startswith("CP-"):
+            raw_id = raw_id[3:]
+        try:
+            complaint_id = int(raw_id)
+        except (TypeError, ValueError):
+            from django.http import Http404
+            raise Http404
+        obj = get_object_or_404(self.filter_queryset(self.get_queryset()), pk=complaint_id)
+        self.check_object_permissions(self.request, obj)
+        return obj
 
     def list(self, request, *args, **kwargs):
         return Response({"ok": True, "complaints": ComplaintSerializer(self.get_queryset(), many=True).data})
