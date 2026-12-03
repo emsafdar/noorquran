@@ -216,10 +216,6 @@ class SiteSettings(models.Model):
     facebook = models.URLField(blank=True, default="")
     youtube = models.URLField(blank=True, default="")
     instagram = models.URLField(blank=True, default="")
-    tiktok = models.URLField(blank=True, default="")
-    contact_email = models.EmailField(blank=True, default="")
-    address = models.CharField(max_length=300, blank=True, default="")
-    logo_url = models.URLField(blank=True, default="")
     admission_fee = models.PositiveIntegerField(default=10)
     admission_waived = models.BooleanField(default=True)
     family_discount_pct = models.PositiveIntegerField(default=20)
@@ -238,6 +234,10 @@ class SiteSettings(models.Model):
     kpi_teachers = models.CharField(max_length=20, blank=True, default="")
     kpi_rating = models.CharField(max_length=20, blank=True, default="")
     kpi_countries = models.CharField(max_length=20, blank=True, default="")
+    tiktok = models.URLField(blank=True, default="")
+    contact_email = models.EmailField(blank=True, default="")
+    address = models.CharField(max_length=300, blank=True, default="")
+    logo_url = models.URLField(blank=True, default="")
 
     @classmethod
     def load(cls):
@@ -291,8 +291,8 @@ class Page(models.Model):
     slug = models.CharField(max_length=16, choices=SLUG_CHOICES, unique=True)
     title = models.CharField(max_length=120)
     body = models.TextField(blank=True, default="")
-    attachment_url = models.URLField(blank=True, default="")
     custom = models.BooleanField(default=False)
+    attachment_url = models.URLField(blank=True, default="")
 
     def __str__(self):
         return self.title
