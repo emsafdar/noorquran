@@ -43,6 +43,7 @@ from .models import (
     Review,
     SiteSettings,
     StartupSetup,
+    DashboardGuideProgress,
     Slot,
     Step,
     TeacherInterest,
@@ -4326,3 +4327,27 @@ class StartupSetupView(APIView):
             return Response(self._snapshot(setup))
 
         return Response({"error": "unknown_action"}, status=400)
+
+
+class DashboardGuideView(APIView):
+    """Read and update the signed-in user's quick dashboard guide state."""
+
+    permission_classes = [IsAuthenticated]
+
+    def _progress(self, user):
+        obj, _ = DashboardGuideProgress.objects.get_or_create(user=user)
+        return obj
+
+    def get(self, request):
+        obj = self._progress(request.user)
+        return Response({"completed": obj.completed, "dismissed": obj.dismissed})
+
+    def put(self, request):
+        obj = self._progress(request.user)
+        data = request.data if isinstance(request.data, dict) else {}
+        if "completed" in data:
+            obj.completed = bool(data.get("completed"))
+        if "dismissed" in data:
+            obj.dismissed = bool(data.get("dismissed"))
+        obj.save(update_fields=["completed", "dismissed", "updated_at"])
+        return Response({"ok": True, "completed": obj.completed, "dismissed": obj.dismissed})
