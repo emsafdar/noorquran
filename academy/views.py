@@ -4072,7 +4072,10 @@ class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
     http_method_names = ["get", "post", "head", "options"]
 
     def get_queryset(self):
-        return Notification.objects.filter(user=self.request.user)[:50]
+        important_kinds = ("approval", "admission", "lesson", "progress", "complaint", "fee", "lesson_paid", "certificate")
+        return Notification.objects.filter(
+            user=self.request.user, kind__in=important_kinds
+        )[:50]
 
     def list(self, request, *args, **kwargs):
         try:
