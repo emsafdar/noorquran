@@ -4079,50 +4079,11 @@ class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
             policy.apply_unpaid_enforcement()
         except Exception:
             pass
-        # Create one persistent reminder per user/class five minutes before
-        # start. The normal notification poll delivers it to the header bell.
-        now = timezone.now()
-        upcoming = Lesson.objects.filter(
-            status__in=("scheduled", "live"),
-            starts_at__gte=now - timedelta(minutes=5),
-            starts_at__lte=now + timedelta(minutes=5)
-        ).select_related("teacher", "admission", "admission__user", "admission__parent")[:100]
-        for lesson in upcoming:
-            codes = set()
-            if lesson.student_code:
-                codes.add(lesson.student_code)
-            if lesson.admission_id:
-                codes.add(lesson.admission.code)
-            if lesson.student_uid:
-                codes.update(Admission.objects.filter(user_id=lesson.student_uid).values_list("code", flat=True))
-            for entry in (lesson.roster or []):
-                if isinstance(entry, dict) and entry.get("studentId"):
-                    codes.add(str(entry.get("studentId")))
-            admissions = [a for a in Admission.objects.filter(code__in=codes).select_related("user", "parent")]
-            recipient_ids = set()
-            if lesson.teacher_id:
-                recipient_ids.add(lesson.teacher_id)
-            for admission in admissions:
-                if admission.user_id:
-                    recipient_ids.add(admission.user_id)
-                parent = admission.parent or (admission.user.parent if admission.user_id else None)
-                if parent:
-                    recipient_ids.add(parent.id)
-            if request.user.id in recipient_ids:
-                label = lesson.course or "Quran class"
-                child_names = ", ".join(a.user.name for a in admissions if a.user_id)
-                child_suffix = (" for " + child_names) if child_names and request.user.role != "teacher" else ""
-                timing = "Class time is now" if lesson.status == "live" or lesson.starts_at <= now else "Class in 5 minutes"
-                reminder = "%s: %s with %s%s. Open Classroom to join or observe." % (
-                    timing, label, lesson.teacher_name or "your teacher", child_suffix)
-                if not Notification.objects.filter(
-                    user=request.user, kind="class_reminder", text=reminder
-                ).exists():
-                    Notification.objects.create(
-                        user=request.user, kind="class_reminder", text=reminder
-                    )
+        # Action reminders are omitted; these tasks are already visible in dashboard queues.
         notifs = list(self.get_queryset())
-        unread = Notification.objects.filter(user=request.user, read=False).count()
+        important_kinds = ("approval", "admission", "lesson", "progress", "complaint", "fee", "lesson_paid", "certificate")
+        notifs = [n for n in notifs if n.kind in important_kinds]
+        unread = Notification.objects.filter(user=request.user, read=False, kind__in=important_kinds).count()
         return Response({"ok": True, "notifications": NotificationSerializer(notifs, many=True).data,
                          "unread": unread})
 
@@ -4130,7 +4091,7 @@ class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
     def mark_read(self, request):
         nid = request.data.get("id")
         if not nid or nid == "all":
-            Notification.objects.filter(user=request.user, read=False).update(read=True)
+            Notification.objects.filter(user=request.user, read=False, kind__in=("approval", "admission", "lesson", "progress", "complaint", "fee", "lesson_paid", "certificate")).update(read=True)
         else:
             try:
                 Notification.objects.filter(user=request.user, pk=num(nid)).update(read=True)
