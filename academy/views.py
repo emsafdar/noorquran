@@ -4144,10 +4144,10 @@ class StartupSetupView(APIView):
             "courses": Course,
         },
         "classes": {
-            "lessons": Lesson,
-            "class_requests": ClassRequest,
-            "class_slots": ClassSlot,
             "teacher_interests": TeacherInterest,
+            "class_slots": ClassSlot,
+            "class_requests": ClassRequest,
+            "lessons": Lesson,
             "trial_bookings": Booking,
             "account_requests": AccountRequest,
         },
@@ -4160,8 +4160,8 @@ class StartupSetupView(APIView):
             "reviews": Review,
         },
         "learning": {
-            "quizzes": Quiz,
             "quiz_attempts": Attempt,
+            "quizzes": Quiz,
             "assignments": Assignment,
             "certificates": Cert,
             "materials": Material,
