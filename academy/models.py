@@ -676,3 +676,22 @@ class PasswordReset(models.Model):
     used = models.BooleanField(default=False)
     attempts = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
+
+class StartupSetup(models.Model):
+    """Singleton, database-backed draft for the admin startup wizard."""
+
+    status = models.CharField(max_length=16, default="not_started")
+    current_step = models.CharField(max_length=40, default="welcome")
+    completed_steps = models.JSONField(default=list, blank=True)
+    data = models.JSONField(default=dict, blank=True)
+    cleanup_history = models.JSONField(default=list, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    @classmethod
+    def load(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def __str__(self):
+        return "Startup setup (%s)" % self.status
