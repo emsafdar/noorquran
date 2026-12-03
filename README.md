@@ -175,6 +175,32 @@ small loader such as `python-dotenv`. Never commit `.env.local`.
 
 ---
 
+## Startup setup wizard
+
+The admin dashboard includes a one-time startup wizard. It opens for an admin
+when setup has not yet been completed and can be reopened from **Admin →
+Settings → Site Settings → Startup Setup Wizard**.
+
+- Progress and the current step are autosaved to the database, so an admin can
+  close the browser or resume after a device restart.
+- The cleanup step is optional and category-based. It previews record counts
+  and requires typing `DELETE TEST DATA` before deletion. Admin accounts,
+  site settings, legal pages, and wizard progress are protected.
+- CSV teacher/student imports accept a header row. Teachers need an email;
+  students can be imported with a name and optional email/phone/course/parent.
+  Imported users receive the temporary password entered for that import.
+- Courses and packages can be entered one per line using the formats shown in
+  the wizard. Privacy, Terms, and Refund page text can be saved there too.
+- Legal document attachments are stored as URLs. Upload PDFs to your approved
+  storage provider and paste the resulting link into the wizard.
+- Take a database backup before using cleanup. The wizard does not create a
+  hosted database backup automatically.
+
+The wizard API is admin-only at `/api/startup-setup/`. Its database changes
+are included in migrations `0003_startupsetup` and
+`0004_startup_site_contact_fields`; deployments run migrations through the
+existing build step.
+
 ## First setup (same as the old system)
 
 1. Create the admin with `python manage.py createsuperuser` (local) or from the
